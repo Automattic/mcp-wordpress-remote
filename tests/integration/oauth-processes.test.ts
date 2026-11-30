@@ -340,6 +340,31 @@ describe('OAuth across proxy processes', () => {
     expect(results.every(result => result.status === 'rejected')).toBe(true);
     expect(browsers).toBe(1);
     expect(grants).toBe(0);
+    await connect();
+    expect(browsers).toBe(2);
+  });
+
+  it('opens no new login tab after an unanswered one times out, until tokens are saved', async () => {
+    const ignored = { OAUTH_FIXTURE_IGNORE: 'true', OAUTH_TIMEOUT_MS: '1000' };
+    await expect(connect(ignored)).rejects.toThrow();
+    const results = await Promise.allSettled([connect(ignored), connect(ignored)]);
+    expect(results.every(result => result.status === 'rejected')).toBe(true);
+    expect(browsers).toBe(1);
+
+    expired();
+    tokenStatus = 400;
+    tokenError = 'invalid_grant';
+    await expect(connect()).rejects.toThrow();
+    expect(browsers).toBe(1);
+  });
+
+  it('opens a new login tab once the cooldown has passed, and clears it on success', async () => {
+    const ignored = { OAUTH_FIXTURE_IGNORE: 'true', OAUTH_TIMEOUT_MS: '1000' };
+    await expect(connect({ ...ignored, OAUTH_PROMPT_COOLDOWN_MS: '1' })).rejects.toThrow();
+    await connect();
+    expect(browsers).toBe(2);
+    expect(grants).toBe(1);
+    expect(() => readFileSync(credentialFile('oauth_prompt.json'))).toThrow();
   });
 
   it('recovers a stale lock left by an absent owner', async () => {
