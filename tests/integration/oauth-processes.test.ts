@@ -248,7 +248,9 @@ describe('OAuth across proxy processes', () => {
             clearTimeout(timer);
             if (rpc.error) reject(new Error(JSON.stringify(rpc.error)));
             else if (rpc.result?.serverInfo?.name !== 'fixture')
-              reject(new Error('Proxy returned degraded initialization'));
+              reject(
+                new Error(`Proxy returned degraded initialization: ${rpc.result?.instructions}`)
+              );
             else resolve();
           }
         }
@@ -348,8 +350,16 @@ describe('OAuth across proxy processes', () => {
     const ignored = { OAUTH_FIXTURE_IGNORE: 'true', OAUTH_TIMEOUT_MS: '1000' };
     await expect(connect(ignored)).rejects.toThrow();
     const results = await Promise.allSettled([connect(ignored), connect(ignored)]);
-    expect(results.every(result => result.status === 'rejected')).toBe(true);
+    for (const result of results) {
+      expect(result.status).toBe('rejected');
+      expect(String((result as PromiseRejectedResult).reason)).toContain('AUTH_PROMPT_COOLDOWN');
+    }
     expect(browsers).toBe(1);
+
+    const lock = credentialFile('oauth.lock');
+    mkdirSync(lock);
+    setTimeout(() => rmSync(lock, { recursive: true }), 500);
+    await expect(connect(ignored)).rejects.toThrow('AUTH_PROMPT_COOLDOWN');
 
     expired();
     tokenStatus = 400;

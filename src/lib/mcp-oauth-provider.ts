@@ -272,6 +272,7 @@ export class MCPOAuthProvider {
         if (!(await lockfile.check(file, { realpath: false }))) {
           const completed = await this.tokens();
           if (this.satisfies(completed, request)) return completed;
+          await this.assertNoUnansweredPrompt();
           throw new OAuthError('Authentication in another process did not complete', 'AUTH_FAILED');
         }
         await delay(Math.min(100, Math.max(0, deadline - Date.now())));
