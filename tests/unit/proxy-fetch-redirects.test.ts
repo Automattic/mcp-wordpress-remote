@@ -92,10 +92,12 @@ describe('proxyFetch redirects', () => {
   it.each([301, 302, 303, 307, 308])('refuses a %i to another host or port', async status => {
     for (const location of crossOrigin()) {
       for (const method of ['POST', 'GET', 'DELETE']) {
-        redirect = { status, location };
-        await expect(
-          proxyFetch(`http://127.0.0.1:${site.port}/mcp`, request(method))
-        ).rejects.toThrow('Refused a redirect');
+        for (const mode of [undefined, 'follow'] as const) {
+          redirect = { status, location };
+          await expect(
+            proxyFetch(`http://127.0.0.1:${site.port}/mcp`, { ...request(method), redirect: mode })
+          ).rejects.toThrow('Refused a redirect');
+        }
       }
     }
     expect(target.hits).toEqual([]);
@@ -115,12 +117,15 @@ describe('proxyFetch redirects', () => {
     });
   });
 
-  it('turns a POST into a GET without a body on a same-origin 303', async () => {
-    redirect = { status: 303, location: '/final' };
-    await proxyFetch(`http://127.0.0.1:${site.port}/mcp`, request('POST'));
+  it.each([301, 302, 303])(
+    'turns a POST into a GET without a body on a same-origin %i',
+    async status => {
+      redirect = { status, location: '/final' };
+      await proxyFetch(`http://127.0.0.1:${site.port}/mcp`, request('POST'));
 
-    expect(site.hits[1]).toMatchObject({ method: 'GET', url: '/final', body: '' });
-  });
+      expect(site.hits[1]).toMatchObject({ method: 'GET', url: '/final', body: '' });
+    }
+  );
 
   it('stops a same-origin redirect loop', async () => {
     redirect = { status: 307, location: '/mcp' };

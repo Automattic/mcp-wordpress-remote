@@ -89,10 +89,11 @@ export async function setupFetchPolyfill(): Promise<void> {
  * @returns Promise resolving to the Response
  */
 export async function proxyFetch(url: string, init?: RequestInit): Promise<Response> {
-  if (init?.redirect) return fetchOnce(url, init);
-
   // fetch follows redirects to any host by default, so a site could send our
-  // headers and body to loopback or LAN services. Follow only same-origin ones.
+  // headers and body to loopback or LAN services. Follow only same-origin ones,
+  // including when a caller asks for 'follow' explicitly.
+  if (init?.redirect && init.redirect !== 'follow') return fetchOnce(url, init);
+
   const origin = new URL(url).origin;
   let current = url;
   let request: RequestInit = { ...init, redirect: 'manual' };
