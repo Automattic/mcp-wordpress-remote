@@ -402,6 +402,53 @@ describe('MCP native OAuth client contract', () => {
     ).toBe(false);
   });
 
+  it.each(['authorization_code', 'implicit'] as const)(
+    'ignores a callback with no JSON object body without ending the %s sign-in',
+    async flow => {
+      const { OAuthCallbackServer } = await import('../../src/lib/oauth-callback-server.js');
+      const events = new EventEmitter();
+      const emitted: string[] = [];
+      for (const name of ['oauth-error', 'oauth-success', 'oauth-code-received'])
+        events.on(name, () => emitted.push(name));
+      const server = new OAuthCallbackServer(
+        {
+          port: 0,
+          host: '127.0.0.1',
+          serverUrlHash: 'callback-test',
+          state: 'expected',
+          issuer,
+          flow,
+        },
+        events
+      );
+      await server.start();
+      const origin = `http://127.0.0.1:${(server as any).server.address().port}`;
+      const path = flow === 'authorization_code' ? '/oauth/callback' : '/oauth/tokens';
+      try {
+        for (const init of [
+          {},
+          { headers: { 'Content-Type': 'text/plain' }, body: '{"state":"expected"}' },
+          { headers: { 'Content-Type': 'application/json' }, body: '["expected"]' },
+        ]) {
+          expect((await fetch(origin + path, { method: 'POST', ...init })).status).toBe(400);
+        }
+        expect(emitted).toEqual([]);
+
+        if (flow === 'authorization_code') {
+          const valid = await fetch(origin + path, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ code: 'valid', state: 'expected' }),
+          });
+          expect(valid.status).toBe(200);
+          expect(emitted).toEqual(['oauth-code-received']);
+        }
+      } finally {
+        await server.stop();
+      }
+    }
+  );
+
   it('isolates the implicit callback and ignores invalid state without consuming a valid callback', async () => {
     const { OAuthCallbackServer } = await import('../../src/lib/oauth-callback-server.js');
     const events = new EventEmitter();
