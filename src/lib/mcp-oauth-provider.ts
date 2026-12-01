@@ -3,7 +3,6 @@
  * Implementation of MCP Authorization specification 2026-07-28
  */
 
-import open from 'open';
 import lockfile from 'proper-lockfile';
 import { setTimeout as delay } from 'node:timers/promises';
 import { refreshAuthorization } from '@modelcontextprotocol/sdk/client/auth.js';
@@ -27,6 +26,8 @@ import {
   writeClientInfo,
   writeTextFile,
   readTextFile,
+  readJsonFile,
+  writeJsonFile,
   deleteConfigFile,
   isTokenValid,
   ensureConfigDir,
@@ -47,6 +48,7 @@ import { logger, showAuthorizationUrl } from './utils.js';
 import { CONFIG, getDefaultOAuthScopes } from './config.js';
 import { selectCallbackPort } from './port-utils.js';
 import { oauthFetch } from './oauth-http.js';
+import { openBrowser } from './browser.js';
 
 /**
  * MCP-compliant OAuth 2.1 Provider for WordPress
@@ -57,6 +59,8 @@ export interface AuthorizationRequest {
   challenge?: WWWAuthenticateHeader;
   scopes?: string[];
 }
+
+const PROMPT_FILE = 'oauth_prompt.json';
 
 export class MCPOAuthProvider {
   private config: MCPOAuthConfig;
@@ -268,6 +272,7 @@ export class MCPOAuthProvider {
         if (!(await lockfile.check(file, { realpath: false }))) {
           const completed = await this.tokens();
           if (this.satisfies(completed, request)) return completed;
+          await this.assertNoUnansweredPrompt();
           throw new OAuthError('Authentication in another process did not complete', 'AUTH_FAILED');
         }
         await delay(Math.min(100, Math.max(0, deadline - Date.now())));
@@ -327,17 +332,39 @@ export class MCPOAuthProvider {
             scope: renewed.scope ?? stored.scope,
             obtained_at: Date.now(),
           };
-          await writeTokens(this.serverUrlHash, tokens);
+          await this.storeTokens(tokens);
           return tokens;
         } catch (error) {
           if (!(error instanceof InvalidGrantError)) throw error;
           await deleteConfigFile(this.serverUrlHash, 'tokens.json');
         }
       }
+      await this.assertNoUnansweredPrompt();
       return await this.performAuthorization();
     } finally {
       await release();
     }
+  }
+
+  private async storeTokens(tokens: WPTokens): Promise<void> {
+    await writeTokens(this.serverUrlHash, tokens);
+    await deleteConfigFile(this.serverUrlHash, PROMPT_FILE);
+  }
+
+  // Each earlier tab's loopback callback has closed, so another prompt only adds a tab that can no longer complete.
+  private async assertNoUnansweredPrompt(): Promise<void> {
+    const prompt = await readJsonFile<{ opened_at?: number; retry_after?: number }>(
+      this.serverUrlHash,
+      PROMPT_FILE
+    );
+    const retryAfter = Number(prompt?.retry_after);
+    if (!Number.isFinite(retryAfter) || retryAfter <= Date.now()) return;
+    const at = (time: number) => new Date(time).toLocaleTimeString();
+    throw new OAuthError(
+      `A WordPress.com sign-in window opened at ${at(Number(prompt?.opened_at) || retryAfter - CONFIG.OAUTH_PROMPT_COOLDOWN)} was not completed, so no new one opens until ${at(retryAfter)}. Retry after that time to get a new sign-in window.`,
+      'AUTH_PROMPT_COOLDOWN',
+      { retryAfter }
+    );
   }
 
   private resourceIndicator(): string {
@@ -425,9 +452,10 @@ export class MCPOAuthProvider {
 
         // Step 6: Open browser for user authorization
         const authorizationCode = this.waitForAuthorizationCode();
+        const opened = Date.now();
         void authorizationCode.catch(() => {});
         try {
-          await open(authUrl);
+          await openBrowser(authUrl);
           logger.oauth('Browser opened successfully');
         } catch (browserError) {
           logger.error('Failed to open browser automatically', 'OAUTH', browserError);
@@ -435,7 +463,17 @@ export class MCPOAuthProvider {
         }
 
         // Step 7: Wait for authorization code
-        const authCode = await authorizationCode;
+        let authCode: string;
+        try {
+          authCode = await authorizationCode;
+        } catch (error) {
+          if (error instanceof OAuthError && error.code === 'TIMEOUT')
+            await writeJsonFile(this.serverUrlHash, PROMPT_FILE, {
+              opened_at: opened,
+              retry_after: Date.now() + CONFIG.OAUTH_PROMPT_COOLDOWN,
+            });
+          throw error;
+        }
 
         // Step 8: Exchange authorization code for access token
         const response = await this.exchangeCodeForTokens(authCode, actualRedirectUri);
@@ -446,7 +484,7 @@ export class MCPOAuthProvider {
         };
 
         // Step 9: Store tokens
-        await writeTokens(this.serverUrlHash, tokens);
+        await this.storeTokens(tokens);
         logger.oauth('OAuth 2.1 tokens stored successfully');
 
         return tokens;

@@ -14,7 +14,7 @@ import {
   OAuthError,
 } from './oauth-types.js';
 import { logger } from './utils.js';
-import { oauthFetch, validateOAuthUrl } from './oauth-http.js';
+import { oauthFetch, validateAuthorizationEndpoint, validateOAuthUrl } from './oauth-http.js';
 import { buildDiscoveryUrls } from '@modelcontextprotocol/sdk/client/auth.js';
 import {
   OAuthMetadataSchema,
@@ -93,7 +93,7 @@ export async function discoverAuthorizationServerMetadata(
     }
     const metadata = parsed.data;
     validateOAuthUrl(metadata.issuer);
-    validateOAuthUrl(metadata.authorization_endpoint);
+    validateAuthorizationEndpoint(metadata.authorization_endpoint);
     validateOAuthUrl(metadata.token_endpoint);
     if (metadata.registration_endpoint) validateOAuthUrl(metadata.registration_endpoint);
     return metadata;

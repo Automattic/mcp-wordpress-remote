@@ -10,6 +10,8 @@
 import { execSync } from 'child_process';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 import { HttpsProxyAgent } from 'https-proxy-agent';
+import type { ClientRequest } from 'http';
+import type { Socket } from 'net';
 import { getConfig } from './config.js';
 import { logger } from './utils.js';
 
@@ -66,6 +68,27 @@ function detectMacOsProxy(): MacOsProxyInfo | null {
  */
 export function isSocksProxy(url: string): boolean {
   return url.toLowerCase().startsWith('socks');
+}
+
+/**
+ * https-proxy-agent replays a non-200 CONNECT reply as the site's own response,
+ * with no TLS, so the proxy could forge it. Fail the request instead, without
+ * the proxy's status, headers or body.
+ */
+export class TunnelOnlyProxyAgent extends HttpsProxyAgent<string> {
+  async connect(
+    req: ClientRequest,
+    opts: Parameters<HttpsProxyAgent<string>['connect']>[1]
+  ): Promise<Socket> {
+    let status: number | undefined;
+    req.once('proxyConnect', ({ statusCode }: { statusCode: number }) => (status = statusCode));
+    const socket = await super.connect(req, opts);
+    if (status !== 200) {
+      socket.destroy();
+      throw new Error('The HTTP proxy refused to open a tunnel to the site');
+    }
+    return socket;
+  }
 }
 
 /**
@@ -179,7 +202,24 @@ function getPacLoadTimeoutMs(): number {
   return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_PAC_LOAD_TIMEOUT_MS;
 }
 
+const PAC_ALERT_MAX_LENGTH = 500;
+
+// pac-resolver's default alert() prints to stdout, which is the JSON-RPC stream.
+function pacAlert(message: unknown = ''): void {
+  const text = String(message)
+    .replace(/[\r\n]+/g, ' ')
+    .slice(0, PAC_ALERT_MAX_LENGTH);
+  logger.debug(`PAC alert: ${text}`, 'PROXY');
+}
+
 async function loadPacResolver(pacUrl: string, signal: AbortSignal): Promise<PacResolverFn> {
+  if (!pacUrl.toLowerCase().startsWith('https:')) {
+    logger.warn(
+      `PAC file ${sanitizeProxyUrl(pacUrl)} is not fetched over HTTPS; anyone on the network path can change it`,
+      'PROXY'
+    );
+  }
+
   // Fetch PAC file directly (not through proxy)
   const response = await fetch(pacUrl, { signal });
   if (!response.ok) {
@@ -191,7 +231,7 @@ async function loadPacResolver(pacUrl: string, signal: AbortSignal): Promise<Pac
   const { getQuickJS } = await import('@tootallnate/quickjs-emscripten');
   const { createPacResolver } = await import('pac-resolver');
   const qjs = await getQuickJS();
-  return createPacResolver(qjs, pacScript);
+  return createPacResolver(qjs, pacScript, { sandbox: { alert: pacAlert } });
 }
 
 /**
@@ -331,7 +371,7 @@ export async function getAgentForUrl(url: string): Promise<ProxyAgent | undefine
             `PAC returned HTTP proxy for ${url}: ${sanitizeProxyUrl(proxyUrl)}`,
             'PROXY'
           );
-          return new HttpsProxyAgent(proxyUrl);
+          return new TunnelOnlyProxyAgent(proxyUrl);
         }
       }
 
@@ -347,7 +387,7 @@ export async function getAgentForUrl(url: string): Promise<ProxyAgent | undefine
     const { url: proxyUrl, type } = proxyConfig.envProxy;
     try {
       logger.debug(`Using env proxy ${sanitizeProxyUrl(proxyUrl)} for ${url}`, 'PROXY');
-      return type === 'socks' ? new SocksProxyAgent(proxyUrl) : new HttpsProxyAgent(proxyUrl);
+      return type === 'socks' ? new SocksProxyAgent(proxyUrl) : new TunnelOnlyProxyAgent(proxyUrl);
     } catch (error) {
       logger.error(`Invalid proxy URL "${proxyUrl}": ${error}`, 'PROXY');
       return undefined;

@@ -1,6 +1,7 @@
 export default async function open(url: string): Promise<void> {
   const authorization = new URL(url);
   process.send?.({ kind: 'browser', scope: authorization.searchParams.get('scope') });
+  if (process.env.OAUTH_FIXTURE_IGNORE === 'true') return;
   setTimeout(() => {
     void fetch(authorization.searchParams.get('redirect_uri')!, {
       method: 'POST',
