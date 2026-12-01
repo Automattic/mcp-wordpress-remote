@@ -116,6 +116,7 @@ export function log(
     try {
       const fd = fs.openSync(process.env.LOG_FILE, LOG_FILE_FLAGS, 0o600);
       try {
+        secureLogFile(fd);
         fs.writeSync(fd, logMessage);
       } finally {
         fs.closeSync(fd);
@@ -127,6 +128,17 @@ export function log(
       }
     }
   }
+}
+
+// openSync's 0600 applies only to a new file, and a log from an older version
+// may be world-readable. Tighten our own file and refuse anyone else's.
+function secureLogFile(fd: number): void {
+  if (process.platform === 'win32') return;
+  const { uid, mode } = fs.fstatSync(fd);
+  if (uid !== process.getuid?.()) {
+    throw Object.assign(new Error('LOG_FILE belongs to another user'), { code: 'NOT_OWNER' });
+  }
+  if (mode & 0o077) fs.fchmodSync(fd, 0o600);
 }
 
 /**

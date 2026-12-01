@@ -270,6 +270,42 @@ describe('Utils Module', () => {
       expect(process.stderr.write).toHaveBeenCalledTimes(1);
     });
 
+    it('makes an existing world-readable LOG_FILE private before writing', async () => {
+      if (process.platform === 'win32') return;
+      const logFile = path.join(tempDir, 'test.log');
+      fs.writeFileSync(logFile, 'old\n');
+      fs.chmodSync(logFile, 0o644);
+      restoreEnv = mockEnv({ LOG_FILE: logFile });
+
+      const { log, LogLevel } = await import('../../src/lib/utils.js');
+      log('File log test', LogLevel.INFO, 'TEST');
+
+      expect(fs.statSync(logFile).mode & 0o777).toBe(0o600);
+      expect(fs.readFileSync(logFile, 'utf-8')).toMatch(/^old\n.*File log test/s);
+    });
+
+    it("does not write to another user's LOG_FILE", async () => {
+      if (process.platform === 'win32') return;
+      const logFile = path.join(tempDir, 'test.log');
+      fs.writeFileSync(logFile, '');
+      const fstatSync = fs.fstatSync;
+      jest.spyOn(fs, 'fstatSync').mockImplementation(((fd: number) => ({
+        ...fstatSync(fd),
+        uid: process.getuid!() + 1,
+      })) as typeof fs.fstatSync);
+      restoreEnv = mockEnv({ LOG_FILE: logFile });
+
+      try {
+        const { log, LogLevel } = await import('../../src/lib/utils.js');
+        log('File log test', LogLevel.INFO, 'TEST');
+      } finally {
+        jest.restoreAllMocks();
+      }
+
+      expect(fs.readFileSync(logFile, 'utf-8')).toBe('');
+      expect(process.stderr.write).toHaveBeenCalledWith('Cannot write LOG_FILE: NOT_OWNER\n');
+    });
+
     it('uses INFO level when NODE_ENV is unset', async () => {
       restoreEnv = mockEnv({ LOG_TO_STDERR: 'true' });
       delete process.env.NODE_ENV;
