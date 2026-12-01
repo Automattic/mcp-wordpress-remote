@@ -218,6 +218,11 @@ async function loadPacResolver(pacUrl: string, signal: AbortSignal): Promise<Pac
     );
   }
 
+  // fetch rejects a URL with credentials, and its error quotes the whole URL.
+  if (/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(pacUrl)) {
+    throw new Error('PAC URLs with a user name or password are not supported');
+  }
+
   // Fetch PAC file directly (not through proxy)
   const response = await fetch(pacUrl, { signal });
   if (!response.ok) {
@@ -373,10 +378,8 @@ export async function getAgentForUrl(url: string): Promise<ProxyAgent | undefine
         }
       }
 
-      logger.debug(
-        `PAC returned no usable proxy for ${url}: ${result.replace(/\S*@/g, '***@')}`,
-        'PROXY'
-      );
+      // The raw result can hold credentials that the patterns above did not parse.
+      logger.debug(`PAC returned no usable proxy for ${url}`, 'PROXY');
     } catch (error) {
       logger.warn(`PAC evaluation failed for ${url}: ${error}`, 'PROXY');
     }

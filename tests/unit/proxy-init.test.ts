@@ -189,6 +189,41 @@ describe('proxy credentials in logs', () => {
     expect(logged).not.toMatch(/user|pass|p%40ss/);
   });
 
+  it.each([
+    // fetch rejects this URL with an error that quotes it.
+    ['a PAC URL', 'https://alice:secret@pac.example/proxy.pac', 'DIRECT'],
+    [
+      'a PAC result it cannot parse',
+      'https://pac.example/proxy.pac',
+      'PROXY alice:super secret@h:8080',
+    ],
+  ])('never logs credentials in %s', async (_case, pacUrl, pacResult) => {
+    restoreEnv = mockEnv({
+      ...NO_PROXY_ENV,
+      USE_SYSTEM_PROXY: 'true',
+      LOG_LEVEL: '3',
+      LOG_TO_STDERR: 'true',
+      LOG_FILE: '',
+    });
+    const originalFetch = globalThis.fetch;
+    const pac = `function FindProxyForURL(u, h) { return "${pacResult}"; }`;
+    globalThis.fetch = jest.fn((input: string | URL | Request, init?: RequestInit) =>
+      String(input).includes('@') ? originalFetch(input, init) : Promise.resolve(new Response(pac))
+    ) as typeof fetch;
+    const stderr = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+    try {
+      const proxy = await import('../../src/lib/proxy-utils.js');
+      await proxy.initializeProxy(() => ({ pacUrl, socks: null }));
+      await proxy.getAgentForUrl('https://public-api.wordpress.com');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    const logged = stderr.mock.calls.map(([chunk]) => String(chunk)).join('');
+    expect(logged).toContain('PAC');
+    expect(logged).not.toMatch(/alice|secret|super/);
+  });
 });
 
 describe('env proxies without USE_SYSTEM_PROXY', () => {
