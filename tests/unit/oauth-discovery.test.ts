@@ -156,11 +156,13 @@ describe('MCP OAuth discovery and endpoint trust', () => {
     });
   });
 
-  it('accepts an authorization endpoint with a query', async () => {
+  it.each([
+    'https://issuer.example/authorize?tenant=one&x=a-b_c.d~e',
+    'https://issuer.example/authorize?',
+  ])('accepts the authorization endpoint %s', async authorizationEndpoint => {
     const { discoverAuthorizationServerMetadata } = await import(
       '../../src/lib/mcp-oauth-utils.js'
     );
-    const authorizationEndpoint = 'https://issuer.example/authorize?tenant=one&x=a-b_c.d~e';
     nock('https://issuer.example')
       .get('/.well-known/oauth-authorization-server/tenant')
       .reply(200, { ...metadata(), authorization_endpoint: authorizationEndpoint });

@@ -66,7 +66,8 @@ export function browserSafeUrl(value: string): string {
  */
 export function validateAuthorizationEndpoint(value: string): URL {
   const url = validateOAuthUrl(value);
-  if (browserSafeUrl(value) !== url.toString())
+  const { protocol, host, pathname, search } = url;
+  if (browserSafeUrl(value) !== `${protocol}//${host}${pathname}${search}`)
     throw new OAuthError(
       'Authorization endpoint contains characters that are not allowed',
       'INVALID_OAUTH_URL'
