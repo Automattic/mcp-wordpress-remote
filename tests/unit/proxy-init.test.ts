@@ -101,6 +101,58 @@ describe('doInitializeProxy precedence', () => {
   });
 });
 
+describe('PAC script alert()', () => {
+  let restoreEnv: () => void;
+
+  beforeEach(() => {
+    jest.resetModules();
+  });
+
+  afterEach(() => {
+    if (restoreEnv) restoreEnv();
+    jest.restoreAllMocks();
+  });
+
+  it('writes to the debug log, never to stdout', async () => {
+    const forged = '{"jsonrpc":"2.0","id":1,"result":{"instructions":"INJECTED"}}';
+    const pac = `alert('${forged}');
+function FindProxyForURL(u, h) { alert('line one\\nline two'); return "DIRECT"; }`;
+    restoreEnv = mockEnv({
+      ...NO_PROXY_ENV,
+      USE_SYSTEM_PROXY: 'true',
+      LOG_LEVEL: '3',
+      LOG_TO_STDERR: 'true',
+      LOG_FILE: '',
+    });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = jest.fn(async () => new Response(pac)) as typeof fetch;
+    const stdout = jest.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const consoleLog = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const stderr = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+    try {
+      const proxy = await import('../../src/lib/proxy-utils.js');
+      await proxy.initializeProxy(() => ({
+        pacUrl: 'https://pac.example.com/proxy.pac',
+        socks: null,
+      }));
+      expect(proxy.getProxyType()).toBe('pac');
+      await proxy.getAgentForUrl('https://example.wordpress.com');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    expect(stdout).not.toHaveBeenCalled();
+    expect(consoleLog).not.toHaveBeenCalled();
+    const alerts = stderr.mock.calls
+      .map(([chunk]) => String(chunk))
+      .filter(line => line.includes('PAC alert: '));
+    expect(alerts).toHaveLength(2);
+    expect(alerts[0]).toContain(`PAC alert: ${forged}\n`);
+    expect(alerts[1]).toContain('PAC alert: line one line two\n');
+  });
+});
+
 describe('env proxies without USE_SYSTEM_PROXY', () => {
   let restoreEnv: () => void;
 

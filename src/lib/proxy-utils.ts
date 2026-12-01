@@ -179,7 +179,24 @@ function getPacLoadTimeoutMs(): number {
   return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_PAC_LOAD_TIMEOUT_MS;
 }
 
+const PAC_ALERT_MAX_LENGTH = 500;
+
+// pac-resolver's default alert() prints to stdout, which is the JSON-RPC stream.
+function pacAlert(message: unknown = ''): void {
+  const text = String(message)
+    .replace(/[\r\n]+/g, ' ')
+    .slice(0, PAC_ALERT_MAX_LENGTH);
+  logger.debug(`PAC alert: ${text}`, 'PROXY');
+}
+
 async function loadPacResolver(pacUrl: string, signal: AbortSignal): Promise<PacResolverFn> {
+  if (!pacUrl.toLowerCase().startsWith('https:')) {
+    logger.warn(
+      `PAC file ${sanitizeProxyUrl(pacUrl)} is not fetched over HTTPS; anyone on the network path can change it`,
+      'PROXY'
+    );
+  }
+
   // Fetch PAC file directly (not through proxy)
   const response = await fetch(pacUrl, { signal });
   if (!response.ok) {
@@ -191,7 +208,7 @@ async function loadPacResolver(pacUrl: string, signal: AbortSignal): Promise<Pac
   const { getQuickJS } = await import('@tootallnate/quickjs-emscripten');
   const { createPacResolver } = await import('pac-resolver');
   const qjs = await getQuickJS();
-  return createPacResolver(qjs, pacScript);
+  return createPacResolver(qjs, pacScript, { sandbox: { alert: pacAlert } });
 }
 
 /**
