@@ -43,7 +43,7 @@ import {
   generateSecureState,
 } from './mcp-oauth-utils.js';
 import { setupWPOAuthCallbackServer } from './oauth-callback-server.js';
-import { logger } from './utils.js';
+import { logger, showAuthorizationUrl } from './utils.js';
 import { CONFIG, getDefaultOAuthScopes } from './config.js';
 import { selectCallbackPort } from './port-utils.js';
 import { oauthFetch } from './oauth-http.js';
@@ -422,7 +422,6 @@ export class MCPOAuthProvider {
         );
 
         logger.oauth('Built OAuth 2.1 authorization URL');
-        logger.debug('Authorization URL', 'OAUTH', { url: authUrl });
 
         // Step 6: Open browser for user authorization
         const authorizationCode = this.waitForAuthorizationCode();
@@ -432,10 +431,7 @@ export class MCPOAuthProvider {
           logger.oauth('Browser opened successfully');
         } catch (browserError) {
           logger.error('Failed to open browser automatically', 'OAUTH', browserError);
-          logger.info('\n=== MANUAL ACTION REQUIRED ===');
-          logger.info('Please manually open the following URL in your browser:');
-          logger.info(`${authUrl}`);
-          logger.info('===============================\n');
+          showAuthorizationUrl(authUrl);
         }
 
         // Step 7: Wait for authorization code

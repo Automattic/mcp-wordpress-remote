@@ -49,7 +49,9 @@ describe('Utils Module', () => {
       log('Test message', LogLevel.INFO, 'TEST');
 
       expect(process.stderr.write).toHaveBeenCalledWith(
-        expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z \[INFO\] \[TEST\] Test message\n$/)
+        expect.stringMatching(
+          /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z \[INFO\] \[TEST\] Test message\n$/
+        )
       );
     });
 
@@ -134,9 +136,7 @@ describe('Utils Module', () => {
       expect(process.stderr.write).toHaveBeenCalledWith(
         expect.stringMatching(/"message":\s*"connection refused"/)
       );
-      expect(process.stderr.write).toHaveBeenCalledWith(
-        expect.stringMatching(/"name":\s*"Error"/)
-      );
+      expect(process.stderr.write).toHaveBeenCalledWith(expect.stringMatching(/"name":\s*"Error"/));
       expect(process.stderr.write).toHaveBeenCalledWith(expect.stringMatching(/"stack":/));
     });
 
@@ -163,7 +163,9 @@ describe('Utils Module', () => {
         expect.stringMatching(/"statusCode":\s*404/)
       );
       expect(process.stderr.write).toHaveBeenCalledWith(
-        expect.stringMatching(/"endpoint":\s*"https:\/\/example\.com\/\?rest_route=\/wp\/v2\/wpmcp"/)
+        expect.stringMatching(
+          /"endpoint":\s*"https:\/\/example\.com\/\?rest_route=\/wp\/v2\/wpmcp"/
+        )
       );
     });
 
@@ -242,9 +244,40 @@ describe('Utils Module', () => {
       });
 
       // Import should create the directory
-      await import('../../src/lib/utils.js');
+      const { log, LogLevel } = await import('../../src/lib/utils.js');
+      log('File log test', LogLevel.INFO, 'TEST');
 
       expect(fs.existsSync(logDir)).toBe(true);
+      if (process.platform !== 'win32') {
+        expect(fs.statSync(logDir).mode & 0o777).toBe(0o700);
+        expect(fs.statSync(logFile).mode & 0o777).toBe(0o600);
+      }
+    });
+
+    it('does not write through a symlink at LOG_FILE', async () => {
+      if (process.platform === 'win32') return;
+      const target = path.join(tempDir, 'target');
+      const logFile = path.join(tempDir, 'test.log');
+      fs.writeFileSync(target, '');
+      fs.symlinkSync(target, logFile);
+      restoreEnv = mockEnv({ LOG_FILE: logFile });
+
+      const { log, LogLevel } = await import('../../src/lib/utils.js');
+      log('File log test', LogLevel.INFO, 'TEST');
+      log('File log test', LogLevel.INFO, 'TEST');
+
+      expect(fs.readFileSync(target, 'utf-8')).toBe('');
+      expect(process.stderr.write).toHaveBeenCalledTimes(1);
+    });
+
+    it('uses INFO level when NODE_ENV is unset', async () => {
+      restoreEnv = mockEnv({ LOG_TO_STDERR: 'true' });
+      delete process.env.NODE_ENV;
+
+      const { log, LogLevel } = await import('../../src/lib/utils.js');
+      log('Debug message', LogLevel.DEBUG, 'TEST');
+
+      expect(process.stderr.write).not.toHaveBeenCalled();
     });
   });
 
@@ -312,7 +345,9 @@ describe('Utils Module', () => {
         (logger as any)[method](`${category} test message`);
 
         expect(process.stderr.write).toHaveBeenCalledWith(
-          expect.stringMatching(new RegExp(`\\[INFO\\] \\[${category}\\] ${category} test message\\n$`))
+          expect.stringMatching(
+            new RegExp(`\\[INFO\\] \\[${category}\\] ${category} test message\\n$`)
+          )
         );
       });
 
