@@ -268,6 +268,46 @@ describe('MCPOAuthProvider client registration', () => {
     expect(exchangeSpy).toHaveBeenCalledWith('authorization-code', redirectUriSentToAuthServer);
   });
 
+  // A PowerShell `$(...)` in an endpoint runs on Windows if it reaches `open` unescaped.
+  it('opens the authorization URL with shell metacharacters percent-encoded', async () => {
+    const { MCPOAuthProvider } = await loadModules();
+    const { default: open } = await import('open');
+    const provider: any = new MCPOAuthProvider({ serverUrl, clientId: 'client', scopes: ['read'] });
+    provider.discoverOAuthEndpoints = jest.fn().mockImplementation(async () => {
+      provider.authServerMetadata ??= {
+        issuer: origin,
+        code_challenge_methods_supported: ['S256'],
+      };
+      provider.config.authorizationEndpoint = `${origin}/$(calc)/authorize`;
+      provider.config.tokenEndpoint = `${origin}/oauth/token`;
+    });
+    provider.waitForAuthorizationCode = jest.fn(async () => 'authorization-code');
+    jest.spyOn(provider, 'exchangeCodeForTokens').mockResolvedValue({
+      access_token: 'access-token',
+      token_type: 'Bearer',
+      expires_in: 3600,
+    });
+
+    await provider.performAuthorization();
+
+    expect((open as jest.Mock).mock.calls[0][0]).toMatch(
+      /^https:\/\/example\.com\/%24%28calc%29\/authorize\?/
+    );
+  });
+
+  it('opens an SDK-built authorization URL with shell metacharacters percent-encoded', async () => {
+    const { PersistentWPOAuthClientProvider } = await import(
+      '../../src/lib/persistent-oauth-client-provider.js'
+    );
+    const { default: open } = await import('open');
+
+    await new PersistentWPOAuthClientProvider({ serverUrl }).redirectToAuthorization(
+      new URL(`${origin}/authorize?next=$(calc)`)
+    );
+
+    expect((open as jest.Mock).mock.calls[0][0]).toBe(`${origin}/authorize?next=%24%28calc%29`);
+  });
+
   it('registers the dynamically selected callback port during client registration', async () => {
     const { MCPOAuthProvider } = await loadModules();
     const provider: any = new MCPOAuthProvider({ serverUrl, scopes: ['read'] });
