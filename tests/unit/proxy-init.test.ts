@@ -131,7 +131,27 @@ describe('env proxies without USE_SYSTEM_PROXY', () => {
     await proxy.initializeProxy(() => null);
 
     const agent = await proxy.getAgentForUrl('https://public-api.wordpress.com');
-    expect(agent?.constructor.name).toBe('HttpsProxyAgent');
+    expect(agent?.constructor.name).toBe('TunnelOnlyProxyAgent');
+  });
+
+  it('uses the tunnel-only agent for a PAC PROXY directive', async () => {
+    restoreEnv = mockEnv({ ...NO_PROXY_ENV, USE_SYSTEM_PROXY: 'true' });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = jest.fn(
+      async () => new Response('function FindProxyForURL(u, h) { return "PROXY 127.0.0.1:3128"; }')
+    ) as typeof fetch;
+
+    try {
+      const proxy = await import('../../src/lib/proxy-utils.js');
+      await proxy.initializeProxy(() => ({
+        pacUrl: 'https://pac.example.com/proxy.pac',
+        socks: null,
+      }));
+      const agent = await proxy.getAgentForUrl('https://public-api.wordpress.com');
+      expect(agent?.constructor.name).toBe('TunnelOnlyProxyAgent');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it('skips the env proxy for hosts matching NO_PROXY', async () => {
