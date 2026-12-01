@@ -78,6 +78,24 @@ describe('proxyFetch', () => {
     expect(await parseErrorResponse(response)).toBeInstanceOf(InvalidGrantError);
   });
 
+  it('refuses a proxied redirect to another origin without following it', async () => {
+    restoreEnv = mockEnv({ ...NO_PROXY_ENV, HTTPS_PROXY: 'http://127.0.0.1:3128' });
+    mockNodeFetch.mockImplementationOnce(async () => ({
+      ...nodeFetchResponse(307, ''),
+      headers: new Headers({ Location: 'http://127.0.0.1:9999/internal-admin' }),
+    }));
+
+    const { setupFetchPolyfill, proxyFetch } = await import('../../src/lib/fetch-utils.js');
+    await setupFetchPolyfill();
+    await expect(
+      proxyFetch('https://example.wordpress.com/wp-json/mcp/v1', { method: 'POST', body: '{}' })
+    ).rejects.toThrow('Refused a redirect');
+
+    expect(mockNodeFetch).toHaveBeenCalledTimes(1);
+    const init = mockNodeFetch.mock.calls[0] as unknown as [string, { redirect?: string }];
+    expect(init[1].redirect).toBe('manual');
+  });
+
   it('connects directly when no env proxy is set', async () => {
     restoreEnv = mockEnv(NO_PROXY_ENV);
 

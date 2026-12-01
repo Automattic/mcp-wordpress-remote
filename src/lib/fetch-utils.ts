@@ -13,6 +13,8 @@ import { MCP_WORDPRESS_REMOTE_VERSION } from './config.js';
 import { initializeProxy, getAgentForUrl, isProxyConfigured, getProxyType } from './proxy-utils.js';
 import { nodeReadableToWeb } from './node-web-stream.js';
 
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 5;
 const PROXY_PRODUCT = `mcp-wordpress-remote/${MCP_WORDPRESS_REMOTE_VERSION}`;
 let clientProduct: string | undefined;
 
@@ -87,6 +89,42 @@ export async function setupFetchPolyfill(): Promise<void> {
  * @returns Promise resolving to the Response
  */
 export async function proxyFetch(url: string, init?: RequestInit): Promise<Response> {
+  if (init?.redirect) return fetchOnce(url, init);
+
+  // fetch follows redirects to any host by default, so a site could send our
+  // headers and body to loopback or LAN services. Follow only same-origin ones.
+  const origin = new URL(url).origin;
+  let current = url;
+  let request: RequestInit = { ...init, redirect: 'manual' };
+  for (let hops = 0; ; hops++) {
+    const response = await fetchOnce(current, request);
+    if (!REDIRECT_STATUSES.has(response.status)) return response;
+
+    await response.body?.cancel();
+    const location = response.headers.get('Location');
+    const target = location ? new URL(location, current) : null;
+    if (!target || target.origin !== origin) {
+      throw new Error(
+        `Refused a redirect from ${origin} to ${target?.origin ?? 'an invalid location'}; check WP_API_URL`
+      );
+    }
+    if (hops >= MAX_REDIRECTS) throw new Error(`Too many redirects from ${origin}`);
+
+    const method = (request.method ?? 'GET').toUpperCase();
+    if (
+      (response.status === 303 && method !== 'GET' && method !== 'HEAD') ||
+      ((response.status === 301 || response.status === 302) && method === 'POST')
+    ) {
+      const headers = new Headers(request.headers);
+      headers.delete('Content-Type');
+      headers.delete('Content-Length');
+      request = { ...request, method: 'GET', body: undefined, headers };
+    }
+    current = target.toString();
+  }
+}
+
+async function fetchOnce(url: string, init?: RequestInit): Promise<Response> {
   // Identify the MCP client and this proxy to firewalls and security plugins;
   // CUSTOM_HEADERS can override it.
   const headers = new Headers(init?.headers);
