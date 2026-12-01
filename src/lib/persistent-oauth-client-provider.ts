@@ -1,5 +1,4 @@
 import { randomBytes } from 'node:crypto';
-import open from 'open';
 import { EventEmitter } from 'node:events';
 import {
   generateServerUrlHash,
@@ -14,6 +13,7 @@ import {
 } from './persistent-auth-config.js';
 import { WPTokens, WPClientInfo, OAuthError, WPOAuthOptions } from './oauth-types.js';
 import { setupWPOAuthCallbackServer } from './oauth-callback-server.js';
+import { openBrowser } from './browser.js';
 import { logger } from './utils.js';
 import { CONFIG, getDefaultOAuthScopes, getOAuthCallbackPort } from './config.js';
 
@@ -235,7 +235,7 @@ export class PersistentWPOAuthClientProvider {
       const authorization = this.waitForAuthorizationResult();
       void authorization.catch(() => {});
       try {
-        await open(authUrl);
+        await openBrowser(authUrl);
         logger.oauth('Browser opened successfully');
       } catch (browserError) {
         logger.error('Failed to open browser automatically', 'OAUTH', browserError);
@@ -414,7 +414,7 @@ export class PersistentWPOAuthClientProvider {
     logger.oauth(`\nPlease authorize this client by visiting:\n${authorizationUrl.toString()}\n`);
 
     try {
-      await open(authorizationUrl.toString());
+      await openBrowser(authorizationUrl.toString());
       logger.oauth('Browser opened automatically.');
     } catch (error) {
       logger.warn(

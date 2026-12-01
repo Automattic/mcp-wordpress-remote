@@ -3,7 +3,6 @@
  * Implementation of MCP Authorization specification 2026-07-28
  */
 
-import open from 'open';
 import lockfile from 'proper-lockfile';
 import { setTimeout as delay } from 'node:timers/promises';
 import { refreshAuthorization } from '@modelcontextprotocol/sdk/client/auth.js';
@@ -47,6 +46,7 @@ import { logger } from './utils.js';
 import { CONFIG, getDefaultOAuthScopes } from './config.js';
 import { selectCallbackPort } from './port-utils.js';
 import { oauthFetch } from './oauth-http.js';
+import { openBrowser } from './browser.js';
 
 /**
  * MCP-compliant OAuth 2.1 Provider for WordPress
@@ -428,7 +428,7 @@ export class MCPOAuthProvider {
         const authorizationCode = this.waitForAuthorizationCode();
         void authorizationCode.catch(() => {});
         try {
-          await open(authUrl);
+          await openBrowser(authUrl);
           logger.oauth('Browser opened successfully');
         } catch (browserError) {
           logger.error('Failed to open browser automatically', 'OAUTH', browserError);

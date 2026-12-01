@@ -139,6 +139,36 @@ describe('MCP OAuth discovery and endpoint trust', () => {
     }
   );
 
+  it.each([
+    'https://issuer.example/$(calc)/authorize',
+    'https://issuer.example/authorize?x=`calc`',
+    "https://issuer.example/a';calc",
+    'https://$(calc).issuer.example/authorize',
+  ])('rejects an authorization endpoint a shell could run: %s', async authorizationEndpoint => {
+    const { discoverAuthorizationServerMetadata } = await import(
+      '../../src/lib/mcp-oauth-utils.js'
+    );
+    nock('https://issuer.example')
+      .get('/.well-known/oauth-authorization-server/tenant')
+      .reply(200, { ...metadata(), authorization_endpoint: authorizationEndpoint });
+    await expect(discoverAuthorizationServerMetadata(issuer)).rejects.toMatchObject({
+      code: 'INVALID_OAUTH_URL',
+    });
+  });
+
+  it('accepts an authorization endpoint with a query', async () => {
+    const { discoverAuthorizationServerMetadata } = await import(
+      '../../src/lib/mcp-oauth-utils.js'
+    );
+    const authorizationEndpoint = 'https://issuer.example/authorize?tenant=one&x=a-b_c.d~e';
+    nock('https://issuer.example')
+      .get('/.well-known/oauth-authorization-server/tenant')
+      .reply(200, { ...metadata(), authorization_endpoint: authorizationEndpoint });
+    expect((await discoverAuthorizationServerMetadata(issuer)).authorization_endpoint).toBe(
+      authorizationEndpoint
+    );
+  });
+
   it('does not use fallback metadata after a transient server failure', async () => {
     const { discoverAuthorizationServerMetadata } = await import(
       '../../src/lib/mcp-oauth-utils.js'
