@@ -108,6 +108,15 @@ const AUTHORIZATION_CODE_HTML = `
 </html>
 `;
 
+// express.json() leaves the body undefined without a JSON content type. Reading
+// fields from it would throw before the state check, and that error ends the
+// pending sign-in, so treat anything but a JSON object as an empty body.
+function plainBody(body: unknown): Record<string, unknown> {
+  return body && typeof body === 'object' && !Array.isArray(body)
+    ? (body as Record<string, unknown>)
+    : {};
+}
+
 export class OAuthCallbackServer {
   private app: express.Application;
   private server: Server | null = null;
@@ -146,7 +155,7 @@ export class OAuthCallbackServer {
     // Handle authorization code from OAuth 2.1 flow
     this.app.post('/oauth/callback', async (req, res) => {
       try {
-        const { code, state, iss, error } = req.body;
+        const { code, state, iss, error } = plainBody(req.body);
         this.validateResponse(state, iss);
         if (error) throw new OAuthError('Authorization denied or failed', 'AUTH_DENIED');
         if (this.options.flow === 'implicit')
@@ -172,18 +181,20 @@ export class OAuthCallbackServer {
         return;
       }
       try {
-        this.validateResponse(req.body.state, req.body.iss);
+        const body = plainBody(req.body);
+        this.validateResponse(body.state, body.iss);
         if (
-          typeof req.body.access_token !== 'string' ||
-          !req.body.access_token ||
-          (req.body.token_type && req.body.token_type.toLowerCase() !== 'bearer')
+          typeof body.access_token !== 'string' ||
+          !body.access_token ||
+          (body.token_type &&
+            (typeof body.token_type !== 'string' || body.token_type.toLowerCase() !== 'bearer'))
         )
           throw new OAuthError('Invalid implicit token response');
         const tokens: WPTokens = {
-          access_token: req.body.access_token,
+          access_token: body.access_token,
           token_type: 'Bearer',
-          expires_in: req.body.expires_in === undefined ? undefined : Number(req.body.expires_in),
-          scope: req.body.scope,
+          expires_in: body.expires_in === undefined ? undefined : Number(body.expires_in),
+          scope: body.scope as string | undefined,
           obtained_at: Date.now(),
         };
         await writeTokens(this.options.serverUrlHash, tokens);
