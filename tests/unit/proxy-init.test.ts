@@ -101,6 +101,43 @@ describe('doInitializeProxy precedence', () => {
   });
 });
 
+describe('proxy credentials in logs', () => {
+  let restoreEnv: () => void;
+
+  beforeEach(() => {
+    jest.resetModules();
+  });
+
+  afterEach(() => {
+    if (restoreEnv) restoreEnv();
+    jest.restoreAllMocks();
+  });
+
+  it.each([
+    ['SOCKS_PROXY', 'user:pass@h:1'],
+    ['SOCKS_PROXY', 'socks5://user:pass@h:1'],
+    ['HTTPS_PROXY', 'http://user:p%40ss@h:1'],
+    ['HTTPS_PROXY', 'http://user:pass@[not-a-host'],
+  ])('%s=%s never logs the user or password', async (name, value) => {
+    restoreEnv = mockEnv({
+      ...NO_PROXY_ENV,
+      [name]: value,
+      LOG_LEVEL: '3',
+      LOG_TO_STDERR: 'true',
+      LOG_FILE: '',
+    });
+    const stderr = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+    const proxy = await import('../../src/lib/proxy-utils.js');
+    await proxy.initializeProxy(() => null);
+    await proxy.getAgentForUrl('https://public-api.wordpress.com');
+
+    const logged = stderr.mock.calls.map(([chunk]) => String(chunk)).join('');
+    expect(logged).toContain('***@');
+    expect(logged).not.toMatch(/user|pass|p%40ss/);
+  });
+});
+
 describe('env proxies without USE_SYSTEM_PROXY', () => {
   let restoreEnv: () => void;
 

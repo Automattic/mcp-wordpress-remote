@@ -69,16 +69,14 @@ export function isSocksProxy(url: string): boolean {
 }
 
 /**
- * Redact credentials from proxy URL for safe logging
+ * Redact the user and password from a proxy URL for logging, whether or not it
+ * parses or has a scheme (`user:pass@host:port` parses `user:` as the scheme).
  */
 function sanitizeProxyUrl(url: string): string {
-  try {
-    const parsed = new URL(url);
-    if (parsed.password) parsed.password = '***';
-    return parsed.toString();
-  } catch {
-    return url.replace(/\/\/[^:]+:[^@]+@/, '//***:***@');
-  }
+  const scheme = url.match(/^[a-z][a-z0-9+.-]*:\/\//i)?.[0] ?? '';
+  const rest = url.slice(scheme.length);
+  const at = rest.lastIndexOf('@');
+  return at === -1 ? url : `${scheme}***@${rest.slice(at + 1)}`;
 }
 
 /**
@@ -335,7 +333,10 @@ export async function getAgentForUrl(url: string): Promise<ProxyAgent | undefine
         }
       }
 
-      logger.debug(`PAC returned no usable proxy for ${url}: ${result}`, 'PROXY');
+      logger.debug(
+        `PAC returned no usable proxy for ${url}: ${result.replace(/\S*@/g, '***@')}`,
+        'PROXY'
+      );
     } catch (error) {
       logger.warn(`PAC evaluation failed for ${url}: ${error}`, 'PROXY');
     }
@@ -349,7 +350,7 @@ export async function getAgentForUrl(url: string): Promise<ProxyAgent | undefine
       logger.debug(`Using env proxy ${sanitizeProxyUrl(proxyUrl)} for ${url}`, 'PROXY');
       return type === 'socks' ? new SocksProxyAgent(proxyUrl) : new HttpsProxyAgent(proxyUrl);
     } catch (error) {
-      logger.error(`Invalid proxy URL "${proxyUrl}": ${error}`, 'PROXY');
+      logger.error(`Invalid proxy URL "${sanitizeProxyUrl(proxyUrl)}"`, 'PROXY');
       return undefined;
     }
   }
