@@ -30,6 +30,8 @@ Initial authorization uses challenged scopes, otherwise explicitly configured sc
 
 Interactive authorization pauses the upstream HTTP deadline while retaining request cancellation. OAUTH_TIMEOUT_MS bounds the interactive flow and lock wait; it defaults to 30 seconds and can be raised for slower consent flows.
 
+When a browser prompt times out unanswered, its loopback callback closes, so the tab can no longer complete. The owner records the prompt in the cache directory, and until OAUTH_PROMPT_COOLDOWN_MS (default 10 minutes) passes, no process opens another browser window; each fails with AUTH_PROMPT_COOLDOWN and the time it can retry. Saving tokens clears the record. A denial does not start the cooldown.
+
 ## Callback validation
 
 State must match the pending attempt. If the response contains iss, it must match the recorded issuer exactly. If the server advertises authorization_response_iss_parameter_supported=true, missing iss is rejected; otherwise its absence is accepted for compatibility. These checks also apply to error callbacks. A valid denial ends the pending operation promptly.

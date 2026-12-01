@@ -60,6 +60,8 @@ export const CONFIG = {
 
   // Timeout Configuration (in milliseconds)
   OAUTH_TIMEOUT: parsePositiveIntEnv(process.env.OAUTH_TIMEOUT_MS, 30000), // 30 seconds
+  // After an unanswered browser prompt, no process opens another until this passes
+  OAUTH_PROMPT_COOLDOWN: parsePositiveIntEnv(process.env.OAUTH_PROMPT_COOLDOWN_MS, 600000), // 10 minutes
   LOCK_TIMEOUT: 300000, // 5 minutes
 
   // WordPress request timeouts. Native fetch has no default timeout, so a
