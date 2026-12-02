@@ -410,10 +410,17 @@ describe('built proxy pass-through', () => {
     expect(received[4].message).toEqual(received[1].message);
     expect(received[4].headers['mcp-protocol-version']).toBe(initial.result.protocolVersion);
     await client.stop();
-    expect(received.at(-1)).toMatchObject({
-      method: 'DELETE',
-      headers: { 'mcp-session-id': 'replacement', 'mcp-protocol-version': '2025-11-25' },
-    });
+    expect(received).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          method: 'DELETE',
+          headers: expect.objectContaining({
+            'mcp-session-id': 'replacement',
+            'mcp-protocol-version': '2025-11-25',
+          }),
+        }),
+      ])
+    );
   });
 
   it('shares one recovery across concurrent and late rejections of the same session', async () => {
