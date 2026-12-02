@@ -92,14 +92,19 @@ export class TunnelOnlyProxyAgent extends HttpsProxyAgent<string> {
 }
 
 /**
- * Redact the user and password from a proxy URL for logging, whether or not it
- * parses or has a scheme (`user:pass@host:port` parses `user:` as the scheme).
+ * Redact the user, password, and query string from a proxy or PAC URL for
+ * logging, whether or not it parses or has a scheme (`user:pass@host:port`
+ * parses `user:` as the scheme).
  */
 function sanitizeProxyUrl(url: string): string {
-  const scheme = url.match(/^[a-z][a-z0-9+.-]*:\/\//i)?.[0] ?? '';
-  const rest = url.slice(scheme.length);
-  const at = rest.lastIndexOf('@');
-  return at === -1 ? url : `${scheme}***@${rest.slice(at + 1)}`;
+  const prefix = url.match(/^(?:[a-z][a-z0-9+.-]*:)?(?:\/\/|\/\\|\\\\)/i)?.[0] ?? '';
+  const rest = url.slice(prefix.length);
+  const endOfAuthority = rest.search(/[/?#\\]/);
+  const authority = endOfAuthority === -1 ? rest : rest.slice(0, endOfAuthority);
+  const suffix = endOfAuthority === -1 ? '' : rest.slice(endOfAuthority).replace(/\?[^#]*/, '?***');
+  const at = authority.lastIndexOf('@');
+  const safeAuthority = at === -1 ? authority : `***@${authority.slice(at + 1)}`;
+  return `${prefix}${safeAuthority}${suffix}`;
 }
 
 /**
@@ -115,7 +120,9 @@ function sanitizeError(error: unknown): string {
           typeof error.message === 'string'
         ? error.message
         : String(error);
-  return text.includes('@') ? text.replace(/\S+@\S*/g, token => sanitizeProxyUrl(token)) : text;
+  return text.includes('@')
+    ? text.replace(/[^\s"'<>()]+@[^\s"'<>()]*/g, token => sanitizeProxyUrl(token))
+    : text;
 }
 
 /**

@@ -291,6 +291,35 @@ describe('proxy credentials in logs', () => {
     expect(logged).toContain('http://***@h:8080');
     expect(logged).not.toMatch(/alice|secret/);
   });
+
+  it('preserves @ in PAC URL paths and redacts query strings', async () => {
+    restoreEnv = mockEnv({
+      ...NO_PROXY_ENV,
+      USE_SYSTEM_PROXY: 'true',
+      LOG_LEVEL: '3',
+      LOG_TO_STDERR: 'true',
+      LOG_FILE: '',
+    });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = jest.fn(
+      async () => new Response('function FindProxyForURL(u, h) { return "DIRECT"; }')
+    ) as typeof fetch;
+    const stderr = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+    try {
+      const proxy = await import('../../src/lib/proxy-utils.js');
+      await proxy.initializeProxy(() => ({
+        pacUrl: 'https://pac.example/team@corp/proxy.pac?token=topsecret',
+        socks: null,
+      }));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    const logged = stderr.mock.calls.map(([chunk]) => String(chunk)).join('');
+    expect(logged).toContain('https://pac.example/team@corp/proxy.pac?***');
+    expect(logged).not.toContain('topsecret');
+  });
 });
 
 describe('env proxies without USE_SYSTEM_PROXY', () => {
