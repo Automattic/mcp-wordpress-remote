@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
+import { launchedChild } from '../__mocks__/open.js';
 import { mockEnv } from '../utils/test-helpers.js';
 
 describe('MCP native OAuth client contract', () => {
@@ -98,6 +99,7 @@ describe('MCP native OAuth client contract', () => {
         }),
       });
       replies.push(response.status);
+      return launchedChild();
     });
     return replies;
   }
