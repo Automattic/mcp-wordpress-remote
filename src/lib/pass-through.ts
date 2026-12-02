@@ -1,7 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { JSONRPCMessage, JSONRPCRequest, McpError } from '@modelcontextprotocol/sdk/types.js';
-import { MCP_WORDPRESS_REMOTE_VERSION } from './config.js';
+import {
+  JSONRPCError,
+  JSONRPCMessage,
+  JSONRPCRequest,
+  McpError,
+} from '@modelcontextprotocol/sdk/types.js';
+import { CONFIG, MCP_WORDPRESS_REMOTE_VERSION } from './config.js';
 import { APIError } from './oauth-types.js';
 import { apiErrorToMcpError, describeConnectionError } from './error-utils.js';
 import { runToolCallHooks } from './tool-call-hooks.js';
@@ -15,8 +20,23 @@ import { setClientInfo } from './fetch-utils.js';
 import { WordPressRequestParams, WordPressResponse } from './types.js';
 import { logger } from './utils.js';
 
+type SessionHeaders = {
+  id: string;
+  version: string;
+};
+
+type Session = SessionHeaders & {
+  initialize: JSONRPCRequest;
+  recovery?: Promise<void>;
+};
+
 type Pending = {
   request: JSONRPCRequest;
+  session?: Session;
+  originalError?: JSONRPCError;
+  internal?: boolean;
+  cancelled?: boolean;
+  responseTimer?: ReturnType<typeof setTimeout>;
   resolve?: (result: WordPressResponse) => void;
   reject?: (error: Error) => void;
 };
@@ -28,8 +48,8 @@ const isStateless = (message: JSONRPCMessage): boolean =>
   'method' in message && typeof message.params?._meta?.[PROTOCOL_VERSION_META] === 'string';
 
 /**
- * Forward messages; only observe initialization and correlate optional hook requests.
- * Request deadlines are owned by the WordPress transport, which reports them via `fail`.
+ * Forward messages, correlate hook requests and recover expired WordPress sessions.
+ * The WordPress transport enforces HTTP deadlines and reports them via `fail`.
  */
 export async function startPassThrough(local: Transport, remote: WordPressTransport) {
   const pending = new Map<string | number, Pending>();
@@ -37,7 +57,9 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
   let init: Promise<void> | undefined;
   let settleInit: (() => void) | undefined;
   let initError: Error | undefined;
-  let closed = false;
+  let session: Session | undefined;
+  let sessionToEnd: SessionHeaders | undefined;
+  let closing: Promise<void> | undefined;
 
   const output = (message: JSONRPCMessage) => {
     void local
@@ -54,7 +76,20 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
   const finish = (id: string | number) => {
     const entry = pending.get(id);
     pending.delete(id);
+    clearTimeout(entry?.responseTimer);
     return entry;
+  };
+  const deliver = (entry: Pending | undefined, message: JSONRPCMessage) => {
+    if (entry?.resolve) {
+      if ('result' in message) entry.resolve(message.result);
+      else if ('error' in message)
+        entry.reject?.(new McpError(message.error.code, message.error.message, message.error.data));
+      return;
+    }
+    output(message);
+    if (entry?.request.method === 'tools/call' && 'result' in message) {
+      runToolCallHooks({ name: String(entry.request.params?.name ?? ''), wpRequest: hookRequest });
+    }
   };
   const fail = (failed: JSONRPCMessage | undefined, error: Error) => {
     const message = asRequest(failed);
@@ -64,6 +99,14 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
     }
     const entry = finish(message.id);
     if (!entry) return;
+    if (entry.originalError) {
+      deliver(entry, entry.originalError);
+      return;
+    }
+    if (entry.internal) {
+      entry.reject?.(error);
+      return;
+    }
     if (message.method === 'initialize') {
       initError = error;
       if (entry.reject) {
@@ -104,6 +147,29 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
     if (message.id === initializeId) settleInit?.();
   };
 
+  async function forward(message: JSONRPCMessage) {
+    try {
+      logger.debug(
+        `Forwarding client message: ${'method' in message ? message.method : 'response'}`,
+        'PROXY'
+      );
+      await remote.send(message);
+    } catch (error) {
+      fail(message, error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
+  async function forwardDuringRecovery(entry: Pending, timeout: number) {
+    await forward(entry.request);
+    if (pending.get(entry.request.id) !== entry || entry.request.method === 'subscriptions/listen')
+      return;
+    // An accepted HTTP request can still end without its JSON-RPC response.
+    entry.responseTimer = setTimeout(() => {
+      remote.cancelRequest(entry.request.id);
+      fail(entry.request, new Error('WordPress did not answer the request'));
+    }, timeout);
+  }
+
   async function send(message: JSONRPCMessage, callbacks?: Pick<Pending, 'resolve' | 'reject'>) {
     const request = asRequest(message);
     // 2026 HTTP has no client notifications: cancelling means closing the request's stream.
@@ -115,6 +181,7 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
         remote.cancelRequest(entry.request.id);
         return;
       }
+      if (entry) entry.cancelled = true;
     }
     if (request?.method === 'initialize') {
       initializeId = request.id;
@@ -138,20 +205,75 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
         }
         return;
       }
+      await session?.recovery?.catch(() => {});
     }
-    if (closed) {
+    if (closing) {
       callbacks?.reject?.(new Error('WordPress connection closed'));
       return;
     }
-    if (request) pending.set(request.id, { request, ...callbacks });
-    try {
-      logger.debug(
-        `Forwarding client message: ${'method' in message ? message.method : 'response'}`,
-        'PROXY'
+    if (request) {
+      pending.set(request.id, {
+        request,
+        session: request.method !== 'initialize' && !isStateless(request) ? session : undefined,
+        ...callbacks,
+      });
+    }
+    await forward(message);
+  }
+
+  async function recover(expired: Session) {
+    logger.info('WordPress session expired; starting a new session', 'SESSION');
+    const request = { ...expired.initialize, id: randomUUID() };
+    const previousId = remote.sessionId;
+    const result = await new Promise<WordPressResponse>((resolve, reject) => {
+      const entry = { request, internal: true, resolve, reject };
+      pending.set(request.id, entry);
+      void forwardDuringRecovery(entry, CONFIG.WP_API_INIT_TIMEOUT);
+    });
+    const id = remote.sessionId;
+    const version = result.protocolVersion;
+    if (session !== expired || closing)
+      throw new Error('WordPress session changed during recovery');
+    if (id && id !== previousId && typeof version === 'string') sessionToEnd = { id, version };
+    if (!id || id === previousId || version !== expired.version) {
+      throw new Error(
+        'WordPress did not initialize a new session with the negotiated protocol version'
       );
-      await remote.send(message);
+    }
+    remote.setSessionId(id);
+    try {
+      await remote.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
     } catch (error) {
-      fail(message, error instanceof Error ? error : new Error(String(error)));
+      if (session === expired) remote.setSessionId(expired.id);
+      throw error;
+    }
+    if (session === expired) {
+      session = { id, version: expired.version, initialize: expired.initialize };
+      setWordPressSession(id, expired.version);
+    }
+  }
+
+  async function retry(entry: Pending, expired: Session, originalError: JSONRPCError) {
+    entry.originalError = originalError;
+    try {
+      if (session === expired && !expired.recovery) {
+        expired.recovery = recover(expired).catch(error => {
+          // Late responses from this session share its failed attempt. New calls can try again.
+          if (session === expired) session = { ...expired, recovery: undefined };
+          logger.warn('WordPress session recovery failed', 'SESSION');
+          throw error;
+        });
+      }
+      await expired.recovery;
+      if (session !== expired) await session?.recovery;
+      if (closing || pending.get(entry.request.id) !== entry) return;
+      if (!session || entry.cancelled) throw new Error('WordPress request cannot be retried');
+      await forwardDuringRecovery(entry, CONFIG.WP_API_TIMEOUT);
+    } catch {
+      if (pending.get(entry.request.id) === entry) {
+        finish(entry.request.id);
+        deliver(entry, originalError);
+      }
     }
   }
 
@@ -166,14 +288,30 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
   };
   const unbindRequest = bindWordPressRequest(hookRequest);
   remote.onmessage = message => {
-    const entry =
-      !('method' in message) && 'id' in message && message.id !== undefined
-        ? finish(message.id)
-        : undefined;
-    if (entry?.request.method === 'initialize') {
+    if (closing) return;
+    const id = !('method' in message) && 'id' in message ? message.id : undefined;
+    const active = id === undefined ? undefined : pending.get(id);
+    if (
+      'error' in message &&
+      message.error.code === -32005 &&
+      active?.session &&
+      !active.originalError &&
+      !active.cancelled
+    ) {
+      // The MCP Adapter rejects the session before dispatching the request.
+      void retry(active, active.session, message);
+      return;
+    }
+    const entry = id === undefined ? undefined : finish(id);
+    if (entry?.request.method === 'initialize' && !entry.internal) {
       if ('result' in message && typeof message.result.protocolVersion === 'string') {
-        remote.setProtocolVersion(message.result.protocolVersion);
-        setWordPressSession(remote.sessionId, message.result.protocolVersion);
+        const { protocolVersion } = message.result;
+        const id = remote.sessionId;
+        remote.setProtocolVersion(protocolVersion);
+        remote.setSessionId(id);
+        setWordPressSession(id, protocolVersion);
+        sessionToEnd = id ? { id, version: protocolVersion } : undefined;
+        session = sessionToEnd ? { ...sessionToEnd, initialize: entry.request } : undefined;
       } else if ('error' in message) initError = new Error(message.error.message);
       logger.debug('Upstream initialization settled', 'PROXY');
       settleInit?.();
@@ -182,16 +320,7 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
       const { tools } = message.result;
       if (Array.isArray(tools)) remote.rememberTools(tools);
     }
-    if (entry?.resolve) {
-      if ('result' in message) entry.resolve(message.result);
-      else if ('error' in message)
-        entry.reject?.(new McpError(message.error.code, message.error.message, message.error.data));
-      return;
-    }
-    output(message);
-    if (entry?.request.method === 'tools/call' && 'result' in message) {
-      runToolCallHooks({ name: String(entry.request.params?.name ?? ''), wpRequest: hookRequest });
-    }
+    deliver(entry, 'error' in message ? (entry?.originalError ?? message) : message);
   };
   remote.onerror = error => logger.error('WordPress transport error', 'PROXY', error);
   local.onerror = error => logger.error('Client transport error', 'PROXY', error);
@@ -206,16 +335,17 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
     }
     void send(message).catch(error => fail(message, error));
   };
-  const close = async () => {
-    if (closed) return;
-    closed = true;
-    unbindRequest();
-    settleInit?.();
-    for (const entry of pending.values()) {
-      entry.reject?.(new Error('WordPress connection closed'));
-    }
-    pending.clear();
-    await Promise.all([remote.close(), local.close()]);
+  const close = () => {
+    closing ??= Promise.resolve().then(async () => {
+      unbindRequest();
+      settleInit?.();
+      for (const id of pending.keys()) {
+        finish(id)?.reject?.(new Error('WordPress connection closed'));
+      }
+      if (sessionToEnd) await remote.endSession(sessionToEnd.id, sessionToEnd.version);
+      await Promise.all([remote.close(), local.close()]);
+    });
+    return closing;
   };
   local.onclose = () => {
     void close();

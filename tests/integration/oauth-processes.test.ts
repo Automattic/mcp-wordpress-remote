@@ -55,6 +55,10 @@ describe('OAuth across proxy processes', () => {
     children = [];
     cache = mkdtempSync(join(directory, 'cache-'));
     server = createServer(async (request, response) => {
+      if (request.method === 'DELETE' && request.url === '/mcp') {
+        response.writeHead(204).end();
+        return;
+      }
       let body = '';
       for await (const chunk of request) body += chunk;
       response.setHeader('Content-Type', 'application/json');

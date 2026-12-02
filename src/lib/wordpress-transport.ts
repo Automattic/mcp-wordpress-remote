@@ -15,6 +15,8 @@ export const CLIENT_INFO_META = 'io.modelcontextprotocol/clientInfo';
 
 /** Methods whose 2026 HTTP requests carry an `Mcp-Name` header. */
 const NAMED_METHODS = new Set(['tools/call', 'resources/read', 'prompts/get']);
+const SESSION_HEADER = 'Mcp-Session-Id';
+const SESSION_END_TIMEOUT_MS = 1500;
 
 /** A tool argument that a 2026 server asks to be mirrored into an `Mcp-Param-*` header. */
 interface HeaderParam {
@@ -23,6 +25,8 @@ interface HeaderParam {
 }
 
 export type WordPressTransport = StreamableHTTPClientTransport & {
+  setSessionId(id: string | undefined): void;
+  endSession(id: string, version: string): Promise<void>;
   /** Abandon an in-flight request by closing its response stream (2026 HTTP cancellation). */
   cancelRequest(id: string | number): void;
   /** Learn `x-mcp-header` annotations from a `tools/list` result. */
@@ -73,6 +77,29 @@ export function createWordPressTransport(
   const toolHeaders = new Map<string, HeaderParam[]>();
   const scopeAttempts = new Set<string>();
   const scopeCounts = new Map<string, number>();
+  // Use only the session accepted by the bridge, even if an unfinished handshake returned a new ID.
+  const sessionHeaders = new Headers({ [SESSION_HEADER]: '' });
+  const requestHeaders = async (
+    message: JSONRPCMessage | undefined,
+    init: RequestInit | undefined,
+    retried: boolean
+  ) => {
+    const headers = new Headers(
+      await getWordPressHeaders(message, {
+        allowUnauthenticated: !retried,
+        interactiveAuth: init?.method !== 'DELETE',
+      })
+    );
+    // The transport owns session/framing headers; configuration cannot replace them.
+    new Headers(init?.headers).forEach((value, name) => headers.set(name, value));
+    if (
+      !headers.get(SESSION_HEADER) ||
+      (message && 'method' in message && message.method === 'initialize')
+    ) {
+      headers.delete(SESSION_HEADER);
+    }
+    return headers;
+  };
   const send = async (
     url: string | URL,
     init: RequestInit | undefined,
@@ -121,9 +148,7 @@ export function createWordPressTransport(
     };
 
     try {
-      const headers = new Headers(
-        await getWordPressHeaders(message, { allowUnauthenticated: !retried })
-      );
+      const headers = await requestHeaders(message, init, retried);
       // Start the deadline after authentication: an interactive OAuth login must not
       // count against it. The GET stream and subscriptions/listen are long-lived by design.
       if (init?.method !== 'GET' && request?.method !== 'subscriptions/listen') {
@@ -132,8 +157,6 @@ export function createWordPressTransport(
           controller.abort();
         }, timeoutMs);
       }
-      // The transport owns session/framing headers; configuration cannot replace them.
-      new Headers(init?.headers).forEach((value, name) => headers.set(name, value));
       const params = message && 'params' in message ? message.params : undefined;
       const metadataVersion = params?._meta?.[PROTOCOL_VERSION_META];
       const version =
@@ -271,8 +294,36 @@ export function createWordPressTransport(
       throw failure(error);
     }
   };
-  const fetch: FetchLike = (url, init) => send(url, init, false);
-  return Object.assign(new StreamableHTTPClientTransport(new URL(getRequestUrl()), { fetch }), {
+  const fetch: FetchLike = async (url, init) => {
+    if (init?.method !== 'DELETE') return send(url, init, false);
+    const headers = await requestHeaders(undefined, init, false);
+    init.signal?.throwIfAborted();
+    return proxyFetch(String(url), { ...init, headers });
+  };
+  const transport = new StreamableHTTPClientTransport(new URL(getRequestUrl()), {
+    fetch,
+    requestInit: { headers: sessionHeaders },
+  });
+  return Object.assign(transport, {
+    setSessionId(id: string | undefined) {
+      sessionHeaders.set(SESSION_HEADER, id ?? '');
+    },
+    async endSession(id: string, version: string) {
+      sessionHeaders.set(SESSION_HEADER, id);
+      transport.setProtocolVersion(version);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          transport.terminateSession().catch(() => {}),
+          new Promise<void>(resolve => {
+            timer = setTimeout(resolve, SESSION_END_TIMEOUT_MS);
+          }),
+        ]);
+      } finally {
+        // The bridge closes the transport next, aborting a DELETE that reached the deadline.
+        clearTimeout(timer);
+      }
+    },
     cancelRequest(id: string | number) {
       inflight.get(id)?.();
     },

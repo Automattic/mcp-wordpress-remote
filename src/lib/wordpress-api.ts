@@ -347,7 +347,7 @@ interface RequestExecutionResult {
 
 export async function getWordPressHeaders(
   requestData: any,
-  options: { allowUnauthenticated?: boolean } = {}
+  options: { allowUnauthenticated?: boolean; interactiveAuth?: boolean } = {}
 ): Promise<Record<string, string>> {
   validateEnvironment();
   // Prepare authorization header - try authentication methods in order of priority
@@ -363,7 +363,7 @@ export async function getWordPressHeaders(
   else if (CONFIG.OAUTH_ENABLED) {
     logger.auth('OAuth is the primary authentication method - attempting to get tokens...');
     const oauthTokens =
-      options.allowUnauthenticated && !CONFIG.WP_API_USERNAME
+      options.interactiveAuth === false || (options.allowUnauthenticated && !CONFIG.WP_API_USERNAME)
         ? await getValidTokens(generateServerUrlHash(getRequestUrl()))
         : await getOAuthTokens();
     if (oauthTokens) {
@@ -622,7 +622,7 @@ async function refreshSession(failedSessionId: string | null): Promise<void> {
 
 /**
  * Send one request to WordPress. While the proxy is running, the request rides its live
- * connection, and session recovery is left to the connected client.
+ * connection and uses the proxy's session recovery.
  *
  * @param useJsonRpc Deprecated and ignored; requests are always sent as JSON-RPC.
  */
