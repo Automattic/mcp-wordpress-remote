@@ -2,7 +2,10 @@ import { EventEmitter } from 'node:events';
 
 function launchedChild(): EventEmitter {
   const child = new EventEmitter();
-  process.nextTick(() => child.emit('spawn'));
+  process.nextTick(() => {
+    child.emit('spawn');
+    child.emit('exit', 0);
+  });
   return child;
 }
 

@@ -9,7 +9,10 @@ import { jest } from '@jest/globals';
 /** The child `open` resolves with once the browser launcher has started. */
 export function launchedChild(): EventEmitter {
   const child = new EventEmitter();
-  process.nextTick(() => child.emit('spawn'));
+  process.nextTick(() => {
+    child.emit('spawn');
+    child.emit('exit', 0);
+  });
   return child;
 }
 
