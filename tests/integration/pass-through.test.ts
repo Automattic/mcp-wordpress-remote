@@ -4,7 +4,8 @@ import { once } from 'node:events';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { connect } from 'node:net';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 
 const PROXY_PATH = process.env.PROXY_TEST_PATH || join(process.cwd(), 'dist/proxy.js');
 const { version } = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf-8'));
@@ -476,6 +477,40 @@ describe('built proxy pass-through', () => {
     expect(received.filter(({ message }) => message.method === 'tools/call')).toHaveLength(1);
   });
 
+  it('sends a call arriving during recovery only on the replacement session', async () => {
+    let release!: () => void;
+    const recoveryStarted = new Promise<void>(ready => {
+      respond = (req, res, message) => {
+        if (message.method === 'initialize') {
+          if (message.id === 0) initialized(res, message.id, 'expired');
+          else {
+            release = () => initialized(res, message.id, 'replacement');
+            ready();
+          }
+        } else if (message.method === 'notifications/initialized') {
+          res.writeHead(202).end();
+        } else if (message.method === 'tools/list' && req.headers['mcp-session-id'] === 'expired') {
+          json(res, expiredSession(message.id), 404);
+        } else {
+          json(res, { jsonrpc: '2.0', id: message.id, result: { tools: [] } });
+        }
+      };
+    });
+    await client.request(0, 'initialize', initialize());
+    const first = client.request(1, 'tools/list');
+    await recoveryStarted;
+    const second = client.request(2, 'tools/list');
+    await client.request(3, 'server/discover', {
+      _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' },
+    });
+    release();
+    expect(await Promise.all([first, second])).toEqual(
+      [1, 2].map(id => ({ jsonrpc: '2.0', id, result: { tools: [] } }))
+    );
+    const attempts = received.filter(({ message }) => message.id === 2);
+    expect(attempts.map(({ headers }) => headers['mcp-session-id'])).toEqual(['replacement']);
+  });
+
   it.each(['initialize', 'initialized notification', 'resent request'])(
     'returns the original WordPress error if the %s fails during recovery',
     async failure => {
@@ -508,12 +543,11 @@ describe('built proxy pass-through', () => {
       };
       await client.request(0, 'initialize', initialize());
       expect(await client.request(1, 'tools/list')).toEqual(expiredSession(1));
-      expect(received.filter(({ message }) => message.method === 'initialize')).toHaveLength(2);
-      expect(received.filter(({ message }) => message.id === 1)).toHaveLength(
+      expect(received.filter(({ message }) => message?.method === 'initialize')).toHaveLength(2);
+      expect(received.filter(({ message }) => message?.id === 1)).toHaveLength(
         failure === 'resent request' ? 2 : 1
       );
       if (failure === 'initialized notification') {
-        await client.stop();
         expect(received.at(-1)).toMatchObject({
           method: 'DELETE',
           headers: { 'mcp-session-id': 'replacement' },
@@ -521,6 +555,85 @@ describe('built proxy pass-through', () => {
       }
     }
   );
+
+  it.each(['WordPress error', 'timeout', 'lost stream'] as const)(
+    'reports the %s from a request sent on the replacement session',
+    async outcome => {
+      const answer = {
+        jsonrpc: '2.0',
+        id: 1,
+        error: {
+          code: -32603,
+          message: 'Internal error: Failed to execute tool',
+          data: { details: 'tool ran' },
+        },
+      };
+      await client.stop();
+      const port = (server.address() as { port: number }).port;
+      client = new Client(`http://127.0.0.1:${port}/mcp`, { WP_API_TIMEOUT_MS: '500' });
+      respond = (req, res, message) => {
+        if (message.method === 'initialize') {
+          initialized(res, message.id, message.id === 0 ? 'expired' : 'replacement');
+        } else if (message.method === 'notifications/initialized') {
+          res.writeHead(202).end();
+        } else if (req.headers['mcp-session-id'] === 'expired') {
+          json(res, expiredSession(message.id), 404);
+        } else if (outcome === 'WordPress error') {
+          json(res, answer, 500);
+        } else if (outcome === 'lost stream') {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(': incomplete\n\n', () => res.destroy());
+        }
+      };
+      await client.request(0, 'initialize', initialize());
+      const response = await client.request(1, 'tools/call', { name: 'fixture', arguments: {} });
+      if (outcome === 'WordPress error') {
+        expect(response).toEqual(answer);
+      } else {
+        expect(response).toMatchObject({
+          jsonrpc: '2.0',
+          id: 1,
+          error: {
+            code: -32001,
+            message:
+              outcome === 'timeout'
+                ? 'MCP error -32001: WordPress API request timed out after 500ms'
+                : 'MCP error -32001: WordPress did not return a complete response to the resent request',
+          },
+        });
+      }
+      expect(
+        received
+          .filter(({ message }) => message.id === 1)
+          .map(({ headers }) => headers['mcp-session-id'])
+      ).toEqual(['expired', 'replacement']);
+    }
+  );
+
+  it('ends each abandoned session before allowing another recovery', async () => {
+    let replacements = 0;
+    respond = (_req, res, message) => {
+      if (message.method === 'initialize') {
+        initialized(
+          res,
+          message.id,
+          message.id === 0 ? 'expired' : `replacement-${++replacements}`
+        );
+      } else if (message.method === 'notifications/initialized') {
+        res.writeHead(500).end();
+      } else {
+        json(res, expiredSession(message.id), 404);
+      }
+    };
+    await client.request(0, 'initialize', initialize());
+    expect(await client.request(1, 'tools/list')).toEqual(expiredSession(1));
+    expect(await client.request(2, 'tools/list')).toEqual(expiredSession(2));
+    expect(
+      received
+        .filter(({ method }) => method === 'DELETE')
+        .map(({ headers }) => headers['mcp-session-id'])
+    ).toEqual(['replacement-1', 'replacement-2']);
+  });
 
   it('sends initialize without the previous session and forwards its rejection without retrying', async () => {
     respond = (_req, res, message) => {
@@ -575,6 +688,42 @@ describe('built proxy pass-through', () => {
         'mcp-protocol-version': '2025-11-25',
       },
     });
+  });
+
+  it('warns once when ending a session without an OAuth token and does not start sign-in', async () => {
+    await client.stop();
+    const cache = mkdtempSync(join(tmpdir(), 'proxy-session-oauth-'));
+    try {
+      const port = (server.address() as { port: number }).port;
+      const browserStub = join(process.cwd(), 'tests/fixtures/oauth-browser-preload.cjs');
+      client = new Client(`http://127.0.0.1:${port}/mcp`, {
+        JWT_TOKEN: '',
+        OAUTH_ENABLED: 'true',
+        WP_API_USERNAME: '',
+        WP_API_PASSWORD: '',
+        WP_MCP_CONFIG_DIR: cache,
+        WP_OAUTH_CLIENT_ID: 'fixture-client',
+        NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require="${browserStub}"`,
+        LOG_LEVEL: '3',
+        LOG_TO_STDERR: 'true',
+      });
+      respond = (_req, res, message) => initialized(res, message.id, 'closing');
+      respondToDelete = res => {
+        res.writeHead(401, { 'WWW-Authenticate': 'Bearer' }).end();
+      };
+      expect(await client.request(0, 'initialize', initialize())).toHaveProperty('result');
+      await client.stop();
+      expect(received.map(({ method }) => method)).toEqual(['POST', 'DELETE']);
+      expect(received[1].headers.authorization).toBeUndefined();
+      expect(received[1].headers['mcp-session-id']).toBe('closing');
+      expect(
+        client.stderr.match(/\[WARN\] \[SESSION\] WordPress session could not be ended/g)
+      ).toHaveLength(1);
+      expect(client.stderr).not.toMatch(/browser launcher|open the sign-in URL|starting OAuth/i);
+    } finally {
+      await client.stop();
+      rmSync(cache, { recursive: true, force: true });
+    }
   });
 
   it('forwards SSE progress, server requests and client replies without waiting for EOF', async () => {

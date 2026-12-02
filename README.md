@@ -148,9 +148,9 @@ For initialization-based MCP connections, the server's selected version and sess
 
 Existing authentication, custom headers, timeout, logging, token-storage, and system-proxy settings remain available. A bare-domain `WP_API_URL` now resolves to `/?rest_route=/mcp/mcp-adapter-default-server`. Full endpoint URLs remain configurable. The archived `wordpress-mcp` plugin's method-only request format and automatic transport fallback have been removed.
 
-If the upstream connection fails during initialization, the proxy retains its degraded response with `experimental.connectionFailed` and no usable capabilities, using the client's offered version. Follow-up requests are rejected locally. An upstream JSON-RPC error during initialization is forwarded to the client.
+If the upstream connection fails during initialization, the proxy retains its degraded response with `experimental.connectionFailed` and no usable capabilities, using the client's offered version. Follow-up requests are rejected locally. The proxy forwards JSON-RPC errors without retrying, except for the `-32005` session rejection described below.
 
-If WordPress returns the `-32005` session-not-found error, the proxy replays the client's handshake with WordPress and resends the request once. If recovery or the resend fails, the client receives the original error. During shutdown the proxy briefly waits for WordPress to delete its session.
+If WordPress returns `-32005` for a request using an established session, the proxy replays the client's handshake with WordPress and resends the request once. The client receives WordPress's answer to the resend, or a timeout if the proxy cannot confirm the result. The original `-32005` is returned if recovery fails, the resend cannot be sent, or WordPress rejects the replacement session with `-32005` again. During shutdown the proxy briefly waits for WordPress to delete its session. An expired OAuth access token can leave the session open until it times out.
 
 Tool-call hooks and `wpRequest` from the `/lib` bundle share the live authenticated connection when the proxy is running. Hook responses remain internal and hook failures cannot change the client response. Standalone `wpRequest` retains its result-returning interface and optional session recovery; both its existing argument shapes are encoded as standard JSON-RPC.
 
