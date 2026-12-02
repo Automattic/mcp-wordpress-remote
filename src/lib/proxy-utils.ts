@@ -92,19 +92,17 @@ export class TunnelOnlyProxyAgent extends HttpsProxyAgent<string> {
 }
 
 /**
- * Redact the user, password, and query string from a proxy or PAC URL for
- * logging, whether or not it parses or has a scheme (`user:pass@host:port`
- * parses `user:` as the scheme).
+ * Redact the user, password, query string, and fragment from a proxy or PAC
+ * URL for logging, whether or not it parses or has a scheme (`user:pass@host`
+ * parses `user:` as the scheme; NTLM-style `DOMAIN\user:pass@host` or raw
+ * `/`, `?`, `#` in passwords must still fail closed).
  */
 function sanitizeProxyUrl(url: string): string {
-  const prefix = url.match(/^(?:[a-z][a-z0-9+.-]*:)?(?:\/\/|\/\\|\\\\)/i)?.[0] ?? '';
-  const rest = url.slice(prefix.length);
-  const endOfAuthority = rest.search(/[/?#\\]/);
-  const authority = endOfAuthority === -1 ? rest : rest.slice(0, endOfAuthority);
-  const suffix = endOfAuthority === -1 ? '' : rest.slice(endOfAuthority).replace(/\?[^#]*/, '?***');
-  const at = authority.lastIndexOf('@');
-  const safeAuthority = at === -1 ? authority : `***@${authority.slice(at + 1)}`;
-  return `${prefix}${safeAuthority}${suffix}`;
+  const scheme = url.match(/^[a-z][a-z0-9+.-]*:\/\//i)?.[0] ?? '';
+  let rest = url.slice(scheme.length);
+  const at = rest.lastIndexOf('@');
+  if (at !== -1) rest = `***@${rest.slice(at + 1)}`;
+  return scheme + rest.replace(/[?#][\s\S]*$/, m => `${m[0]}***`);
 }
 
 /**

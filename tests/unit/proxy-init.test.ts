@@ -168,8 +168,13 @@ describe('proxy credentials in logs', () => {
   it.each([
     ['SOCKS_PROXY', 'user:pass@h:1'],
     ['SOCKS_PROXY', 'socks5://user:pass@h:1'],
+    ['SOCKS_PROXY', 'socks5://CORP\\user:pass@h:1'],
     ['HTTPS_PROXY', 'http://user:p%40ss@h:1'],
     ['HTTPS_PROXY', 'http://user:pass@[not-a-host'],
+    ['HTTPS_PROXY', 'http:/user:pass@h:1'],
+    ['HTTPS_PROXY', 'http://user:pa/ss@h:1'],
+    ['HTTPS_PROXY', 'http://user:pa?ss@h:1'],
+    ['HTTPS_PROXY', 'http://user:pa#ss@h:1'],
   ])('%s=%s never logs the user or password', async (name, value) => {
     restoreEnv = mockEnv({
       ...NO_PROXY_ENV,
@@ -186,7 +191,7 @@ describe('proxy credentials in logs', () => {
 
     const logged = stderr.mock.calls.map(([chunk]) => String(chunk)).join('');
     expect(logged).toContain('***@');
-    expect(logged).not.toMatch(/user|pass|p%40ss/);
+    expect(logged).not.toMatch(/CORP|user|pass|p%40ss|pa\/ss|pa\?ss|pa#ss/);
   });
 
   it.each([
@@ -194,6 +199,7 @@ describe('proxy credentials in logs', () => {
     ['a PAC URL', 'https://alice:secret@pac.example/proxy.pac', 'DIRECT'],
     ['a PAC URL without slashes', 'https:alice:secret@pac.example/proxy.pac', 'DIRECT'],
     ['a PAC URL with backslashes', 'https:\\\\alice:secret@pac.example/proxy.pac', 'DIRECT'],
+    ['a PAC URL with a single slash', 'https:/alice:secret@[bad/p.pac', 'DIRECT'],
     ['an unparseable PAC URL', '//alice:secret@pac.example/proxy.pac', 'DIRECT'],
     [
       'a PAC result it cannot parse',
@@ -292,7 +298,10 @@ describe('proxy credentials in logs', () => {
     expect(logged).not.toMatch(/alice|secret/);
   });
 
-  it('preserves @ in PAC URL paths and redacts query strings', async () => {
+  it.each([
+    ['query string', 'https://pac.example/proxy.pac?token=topsecret', 'https://pac.example/proxy.pac?***'],
+    ['fragment', 'https://pac.example/proxy.pac#tok=topsecret', 'https://pac.example/proxy.pac#***'],
+  ])('redacts %s in PAC URLs', async (_kind, pacUrl, expectedLogged) => {
     restoreEnv = mockEnv({
       ...NO_PROXY_ENV,
       USE_SYSTEM_PROXY: 'true',
@@ -309,7 +318,7 @@ describe('proxy credentials in logs', () => {
     try {
       const proxy = await import('../../src/lib/proxy-utils.js');
       await proxy.initializeProxy(() => ({
-        pacUrl: 'https://pac.example/team@corp/proxy.pac?token=topsecret',
+        pacUrl,
         socks: null,
       }));
     } finally {
@@ -317,7 +326,7 @@ describe('proxy credentials in logs', () => {
     }
 
     const logged = stderr.mock.calls.map(([chunk]) => String(chunk)).join('');
-    expect(logged).toContain('https://pac.example/team@corp/proxy.pac?***');
+    expect(logged).toContain(expectedLogged);
     expect(logged).not.toContain('topsecret');
   });
 });
