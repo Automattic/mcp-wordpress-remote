@@ -14,7 +14,7 @@ import {
 import { WPTokens, WPClientInfo, OAuthError, WPOAuthOptions } from './oauth-types.js';
 import { setupWPOAuthCallbackServer } from './oauth-callback-server.js';
 import { openBrowser } from './browser.js';
-import { logger } from './utils.js';
+import { logger, showAuthorizationUrl } from './utils.js';
 import { CONFIG, getDefaultOAuthScopes, getOAuthCallbackPort } from './config.js';
 
 /**
@@ -221,13 +221,10 @@ export class PersistentWPOAuthClientProvider {
       await callbackServer.start();
       logger.oauth('Callback server started successfully');
 
-      // Generate state parameter for security
-      logger.debug(`Generated state parameter: ${state}`, 'OAUTH');
-
       // Build authorization URL
       const authUrl = this.buildAuthorizationUrl(callbackServer.getCallbackUrl(), state);
 
-      logger.oauth(`Built authorization URL: ${authUrl}`);
+      logger.oauth('Built authorization URL');
       logger.debug(`Callback URL: ${callbackServer.getCallbackUrl()}`, 'OAUTH');
 
       // Open browser to authorization URL
@@ -239,10 +236,7 @@ export class PersistentWPOAuthClientProvider {
         logger.oauth('Browser opened successfully');
       } catch (browserError) {
         logger.error('Failed to open browser automatically', 'OAUTH', browserError);
-        logger.info('\n=== MANUAL ACTION REQUIRED ===');
-        logger.info('Please manually open the following URL in your browser:');
-        logger.info(`${authUrl}`);
-        logger.info('===============================\n');
+        showAuthorizationUrl(authUrl);
         // Don't throw here, continue waiting for manual authorization
       }
 
@@ -411,16 +405,12 @@ export class PersistentWPOAuthClientProvider {
    * Redirect to authorization URL (for browser opening)
    */
   async redirectToAuthorization(authorizationUrl: URL): Promise<void> {
-    logger.oauth(`\nPlease authorize this client by visiting:\n${authorizationUrl.toString()}\n`);
-
     try {
       await openBrowser(authorizationUrl.toString());
       logger.oauth('Browser opened automatically.');
     } catch (error) {
-      logger.warn(
-        'Could not open browser automatically. Please copy and paste the URL above into your browser.',
-        'OAUTH'
-      );
+      logger.warn('Could not open browser automatically.', 'OAUTH');
+      showAuthorizationUrl(authorizationUrl.toString());
     }
   }
 }
