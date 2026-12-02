@@ -436,7 +436,8 @@ If you see "waiting for other instance" messages, this is normal behavior.
 
 - Check if port 3000 is available
 - Try a different port with `OAUTH_CALLBACK_PORT`
-- Manually open the URL shown in logs
+- Open the sign-in URL by hand. While a sign-in waits, the URL is saved in `~/.mcp-auth/wordpress-remote-{version}/{hash}_authorization_url.txt`, readable only by you. Open it in a browser on the same machine. The file is removed when the sign-in ends, so raise `OAUTH_TIMEOUT_MS` if 30 seconds is too short.
+- The log names that file. If the browser launcher cannot start (for example, Linux without `xdg-open`), the message goes to stderr, which your MCP client shows in its log for this server. The URL itself is never written to `LOG_FILE` or stderr.
 
 **OAuth authorization fails:**
 

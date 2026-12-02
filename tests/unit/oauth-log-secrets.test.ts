@@ -1,10 +1,12 @@
 /**
  * The authorization URL carries the OAuth state, which lets whoever reads it
- * finish the sign-in with their own account. It must never reach LOG_FILE, even
- * at DEBUG; when no browser opens it is shown on stderr only.
+ * finish the sign-in with their own account. It must never reach LOG_FILE or
+ * stderr, even at DEBUG. While a sign-in waits, the URL is in a private file
+ * and the log names only that file.
  */
 
 import { jest } from '@jest/globals';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import tmp from 'tmp';
@@ -25,6 +27,20 @@ describe('OAuth secrets in logs', () => {
   let logFile: string;
   let restoreEnv: () => void;
   let stderr: string[];
+  let launcherStarts: boolean;
+  let savedAtLaunch: { file: string; url: string; mode: number }[];
+
+  /** The sign-in URL files that exist right now. */
+  const savedSignInUrls = () =>
+    fs
+      .readdirSync(tempDir, { recursive: true, encoding: 'utf-8' })
+      .filter(name => name.endsWith('_authorization_url.txt'))
+      .map(name => path.join(tempDir, name))
+      .map(file => ({
+        file,
+        url: fs.readFileSync(file, 'utf-8'),
+        mode: fs.statSync(file).mode & 0o777,
+      }));
 
   beforeEach(async () => {
     tempDir = tmp.dirSync({ unsafeCleanup: true }).name;
@@ -38,8 +54,26 @@ describe('OAuth secrets in logs', () => {
       LOG_TO_STDERR: 'true',
     });
     jest.resetModules();
+    savedAtLaunch = [];
     const { default: open } = await import('open');
-    (open as unknown as jest.Mock<() => Promise<void>>).mockRejectedValue(new Error('no browser'));
+    (open as unknown as jest.Mock<(url: string) => Promise<unknown>>).mockImplementation(
+      async url => {
+        savedAtLaunch.push(...savedSignInUrls());
+        const child = new EventEmitter();
+        // The error of a real failed spawn: `spawnargs` holds the URL.
+        const failure = Object.assign(new Error('spawn xdg-open ENOENT'), {
+          errno: -2,
+          code: 'ENOENT',
+          syscall: 'spawn xdg-open',
+          path: 'xdg-open',
+          spawnargs: [url],
+        });
+        process.nextTick(() =>
+          launcherStarts ? child.emit('spawn') : child.emit('error', failure)
+        );
+        return child;
+      }
+    );
     stderr = [];
     jest.spyOn(process.stderr, 'write').mockImplementation(chunk => {
       stderr.push(String(chunk));
@@ -53,63 +87,74 @@ describe('OAuth secrets in logs', () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  const expectShownButNotLogged = async () => {
+  const expectSavedButNeverLogged = async () => {
     const { default: open } = await import('open');
     const url = (open as unknown as jest.Mock).mock.calls[0][0] as string;
     const state = new URL(url).searchParams.get('state')!;
     expect(state).toBeTruthy();
+    expect(savedAtLaunch).toEqual([{ file: expect.any(String), url, mode: 0o600 }]);
+    expect(savedSignInUrls()).toEqual([]);
     const log = fs.readFileSync(logFile, 'utf-8');
-    expect(log).toContain('OAUTH');
-    expect(log).not.toContain(state);
-    const shown = stderr.filter(line => line.includes(state));
-    expect(shown).toHaveLength(1);
-    expect(shown[0]).toContain(url);
+    expect(log).toContain(savedAtLaunch[0].file);
+    expect(log + stderr.join('')).not.toContain(state);
   };
 
-  it('authorization code flow', async () => {
-    const { MCPOAuthProvider } = await import('../../src/lib/mcp-oauth-provider.js');
-    const provider: any = new MCPOAuthProvider({
-      serverUrl: `${origin}/`,
-      clientId: 'client',
-      scopes: ['read'],
+  describe.each([
+    ['starts', true],
+    ['is missing', false],
+  ])('when the browser launcher %s', (_outcome, starts) => {
+    beforeEach(() => {
+      launcherStarts = starts;
     });
-    provider.discoverOAuthEndpoints = jest.fn(async () => {
-      provider.authServerMetadata ??= {
-        issuer: origin,
-        code_challenge_methods_supported: ['S256'],
-      };
-      provider.config.authorizationEndpoint = `${origin}/oauth/authorize`;
-      provider.config.tokenEndpoint = `${origin}/oauth/token`;
+
+    it('authorization code flow', async () => {
+      const { MCPOAuthProvider } = await import('../../src/lib/mcp-oauth-provider.js');
+      const provider: any = new MCPOAuthProvider({
+        serverUrl: `${origin}/`,
+        clientId: 'client',
+        scopes: ['read'],
+      });
+      provider.discoverOAuthEndpoints = jest.fn(async () => {
+        provider.authServerMetadata ??= {
+          issuer: origin,
+          code_challenge_methods_supported: ['S256'],
+        };
+        provider.config.authorizationEndpoint = `${origin}/oauth/authorize`;
+        provider.config.tokenEndpoint = `${origin}/oauth/token`;
+      });
+      provider.waitForAuthorizationCode = jest.fn(async () => 'authorization-code');
+      jest.spyOn(provider, 'exchangeCodeForTokens').mockResolvedValue({
+        access_token: 'access-token',
+        token_type: 'Bearer',
+        expires_in: 3600,
+      });
+
+      await provider.performAuthorization();
+
+      await expectSavedButNeverLogged();
     });
-    provider.waitForAuthorizationCode = jest.fn(async () => 'authorization-code');
-    jest
-      .spyOn(provider, 'exchangeCodeForTokens')
-      .mockResolvedValue({ access_token: 'access-token', token_type: 'Bearer', expires_in: 3600 });
 
-    await provider.performAuthorization();
+    it('implicit flow', async () => {
+      const { PersistentWPOAuthClientProvider } = await import(
+        '../../src/lib/persistent-oauth-client-provider.js'
+      );
+      const provider: any = new PersistentWPOAuthClientProvider({
+        serverUrl: origin,
+        authorizeEndpoint: `${origin}/oauth/authorize`,
+      });
+      provider.waitForAuthorizationResult = jest.fn(async () => ({
+        access_token: 'access-token',
+        token_type: 'Bearer',
+      }));
 
-    await expectShownButNotLogged();
-  });
+      await provider.performAuthorization();
 
-  it('implicit flow', async () => {
-    const { PersistentWPOAuthClientProvider } = await import(
-      '../../src/lib/persistent-oauth-client-provider.js'
-    );
-    const provider: any = new PersistentWPOAuthClientProvider({
-      serverUrl: origin,
-      authorizeEndpoint: `${origin}/oauth/authorize`,
+      await expectSavedButNeverLogged();
     });
-    provider.waitForAuthorizationResult = jest.fn(async () => ({
-      access_token: 'access-token',
-      token_type: 'Bearer',
-    }));
-
-    await provider.performAuthorization();
-
-    await expectShownButNotLogged();
   });
 
   it('SDK redirect to authorization', async () => {
+    launcherStarts = false;
     const { PersistentWPOAuthClientProvider } = await import(
       '../../src/lib/persistent-oauth-client-provider.js'
     );
@@ -119,6 +164,18 @@ describe('OAuth secrets in logs', () => {
       new URL(`${origin}/oauth/authorize?state=sdk-state-value`)
     );
 
-    await expectShownButNotLogged();
+    const log = fs.readFileSync(logFile, 'utf-8');
+    expect(log).toContain('OAUTH');
+    expect(log + stderr.join('')).not.toContain('sdk-state-value');
+  });
+
+  it('a failed launch reports only the error code', async () => {
+    launcherStarts = false;
+    const { openBrowser } = await import('../../src/lib/browser.js');
+
+    const error = await openBrowser(`${origin}/oauth/authorize?state=secret`).catch(e => e);
+
+    expect(error.message).toBe('Browser launcher failed: ENOENT');
+    expect(Object.getOwnPropertyNames(error).sort()).toEqual(['message', 'stack']);
   });
 });

@@ -1,7 +1,15 @@
-export default async function open(url: string): Promise<void> {
+import { EventEmitter } from 'node:events';
+
+function launchedChild(): EventEmitter {
+  const child = new EventEmitter();
+  process.nextTick(() => child.emit('spawn'));
+  return child;
+}
+
+export default async function open(url: string): Promise<EventEmitter> {
   const authorization = new URL(url);
   process.send?.({ kind: 'browser', scope: authorization.searchParams.get('scope') });
-  if (process.env.OAUTH_FIXTURE_IGNORE === 'true') return;
+  if (process.env.OAUTH_FIXTURE_IGNORE === 'true') return launchedChild();
   setTimeout(() => {
     void fetch(authorization.searchParams.get('redirect_uri')!, {
       method: 'POST',
@@ -17,4 +25,5 @@ export default async function open(url: string): Promise<void> {
       throw error;
     });
   }, 400);
+  return launchedChild();
 }

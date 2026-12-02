@@ -13,8 +13,8 @@ import {
 } from './persistent-auth-config.js';
 import { WPTokens, WPClientInfo, OAuthError, WPOAuthOptions } from './oauth-types.js';
 import { setupWPOAuthCallbackServer } from './oauth-callback-server.js';
-import { openBrowser } from './browser.js';
-import { logger, showAuthorizationUrl } from './utils.js';
+import { forgetSignInUrl, openBrowser, openSignInUrl } from './browser.js';
+import { logger } from './utils.js';
 import { CONFIG, getDefaultOAuthScopes, getOAuthCallbackPort } from './config.js';
 
 /**
@@ -231,14 +231,7 @@ export class PersistentWPOAuthClientProvider {
       logger.oauth('Attempting to open browser...');
       const authorization = this.waitForAuthorizationResult();
       void authorization.catch(() => {});
-      try {
-        await openBrowser(authUrl);
-        logger.oauth('Browser opened successfully');
-      } catch (browserError) {
-        logger.error('Failed to open browser automatically', 'OAUTH', browserError);
-        showAuthorizationUrl(authUrl);
-        // Don't throw here, continue waiting for manual authorization
-      }
+      await openSignInUrl(this.serverUrlHash, authUrl);
 
       // Wait for authorization result
       logger.oauth('Waiting for authorization result...');
@@ -266,6 +259,7 @@ export class PersistentWPOAuthClientProvider {
       } catch (stopError) {
         logger.error('Error stopping callback server', 'OAUTH', stopError);
       }
+      await forgetSignInUrl(this.serverUrlHash);
     }
   }
 
@@ -410,7 +404,6 @@ export class PersistentWPOAuthClientProvider {
       logger.oauth('Browser opened automatically.');
     } catch (error) {
       logger.warn('Could not open browser automatically.', 'OAUTH');
-      showAuthorizationUrl(authorizationUrl.toString());
     }
   }
 }

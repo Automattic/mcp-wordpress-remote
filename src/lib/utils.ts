@@ -142,15 +142,6 @@ function secureLogFile(fd: number): void {
 }
 
 /**
- * Show the authorization URL to the user when no browser opened. It carries the
- * OAuth state, which lets whoever reads it finish the sign-in, so it goes to
- * stderr only, never to LOG_FILE.
- */
-export function showAuthorizationUrl(url: string): void {
-  process.stderr.write(`\nOpen this URL in your browser to authorize:\n${url}\n\n`);
-}
-
-/**
  * Convenience logging functions
  */
 export const logger = {

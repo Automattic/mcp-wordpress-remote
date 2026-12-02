@@ -44,11 +44,11 @@ import {
   generateSecureState,
 } from './mcp-oauth-utils.js';
 import { setupWPOAuthCallbackServer } from './oauth-callback-server.js';
-import { logger, showAuthorizationUrl } from './utils.js';
+import { logger } from './utils.js';
 import { CONFIG, getDefaultOAuthScopes } from './config.js';
 import { selectCallbackPort } from './port-utils.js';
 import { oauthFetch } from './oauth-http.js';
-import { openBrowser } from './browser.js';
+import { forgetSignInUrl, openSignInUrl } from './browser.js';
 
 /**
  * MCP-compliant OAuth 2.1 Provider for WordPress
@@ -454,13 +454,7 @@ export class MCPOAuthProvider {
         const authorizationCode = this.waitForAuthorizationCode();
         const opened = Date.now();
         void authorizationCode.catch(() => {});
-        try {
-          await openBrowser(authUrl);
-          logger.oauth('Browser opened successfully');
-        } catch (browserError) {
-          logger.error('Failed to open browser automatically', 'OAUTH', browserError);
-          showAuthorizationUrl(authUrl);
-        }
+        await openSignInUrl(this.serverUrlHash, authUrl);
 
         // Step 7: Wait for authorization code
         let authCode: string;
@@ -492,6 +486,7 @@ export class MCPOAuthProvider {
         await callbackServer.stop();
         await deleteConfigFile(this.serverUrlHash, 'pkce_verifier.txt');
         await deleteConfigFile(this.serverUrlHash, 'oauth_state.txt');
+        await forgetSignInUrl(this.serverUrlHash);
       }
     } catch (error) {
       logger.error('Error during OAuth 2.1 authorization flow', 'OAUTH', error);
