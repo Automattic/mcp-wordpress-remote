@@ -92,16 +92,35 @@ export class TunnelOnlyProxyAgent extends HttpsProxyAgent<string> {
 }
 
 /**
- * Redact credentials from proxy URL for safe logging
+ * Redact the user, password, query string, and fragment from a proxy or PAC
+ * URL for logging, whether or not it parses or has a scheme (`user:pass@host`
+ * parses `user:` as the scheme; NTLM-style `DOMAIN\user:pass@host` or raw
+ * `/`, `?`, `#` in passwords must still fail closed).
  */
 function sanitizeProxyUrl(url: string): string {
-  try {
-    const parsed = new URL(url);
-    if (parsed.password) parsed.password = '***';
-    return parsed.toString();
-  } catch {
-    return url.replace(/\/\/[^:]+:[^@]+@/, '//***:***@');
-  }
+  const scheme = url.match(/^[a-z][a-z0-9+.-]*:\/\//i)?.[0] ?? '';
+  let rest = url.slice(scheme.length);
+  const at = rest.lastIndexOf('@');
+  if (at !== -1) rest = `***@${rest.slice(at + 1)}`;
+  return scheme + rest.replace(/[?#][\s\S]*$/, m => `${m[0]}***`);
+}
+
+/**
+ * Format an error for logging while redacting credentials in any embedded URLs.
+ */
+function sanitizeError(error: unknown): string {
+  const text =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'object' &&
+          error !== null &&
+          'message' in error &&
+          typeof error.message === 'string'
+        ? error.message
+        : String(error);
+  return text.includes('@')
+    ? text.replace(/[^\s"'<>()]+@[^\s"'<>()]*/g, token => sanitizeProxyUrl(token))
+    : text;
 }
 
 /**
@@ -213,7 +232,21 @@ function pacAlert(message: unknown = ''): void {
 }
 
 async function loadPacResolver(pacUrl: string, signal: AbortSignal): Promise<PacResolverFn> {
-  if (!pacUrl.toLowerCase().startsWith('https:')) {
+  // Parse with the same WHATWG URL parser fetch uses, so non-standard forms
+  // (e.g. `https:user:pass@host`, backslashes, or unparseable URLs) cannot
+  // bypass the credential check and reach fetch, whose error quotes the URL.
+  let parsedPacUrl: URL;
+  try {
+    parsedPacUrl = new URL(pacUrl);
+  } catch {
+    throw new Error(`Invalid PAC URL "${sanitizeProxyUrl(pacUrl)}"`);
+  }
+
+  if (parsedPacUrl.username || parsedPacUrl.password) {
+    throw new Error('PAC URLs with a user name or password are not supported');
+  }
+
+  if (parsedPacUrl.protocol !== 'https:') {
     logger.warn(
       `PAC file ${sanitizeProxyUrl(pacUrl)} is not fetched over HTTPS; anyone on the network path can change it`,
       'PROXY'
@@ -221,7 +254,7 @@ async function loadPacResolver(pacUrl: string, signal: AbortSignal): Promise<Pac
   }
 
   // Fetch PAC file directly (not through proxy)
-  const response = await fetch(pacUrl, { signal });
+  const response = await fetch(parsedPacUrl.href, { signal });
   if (!response.ok) {
     throw new Error(`PAC request failed with HTTP ${response.status}`);
   }
@@ -302,7 +335,7 @@ async function doInitializeProxy(detectMacOs: MacOsProxyDetector): Promise<void>
       logger.info(`PAC proxy initialized from ${sanitizeProxyUrl(macProxy.pacUrl)}`, 'PROXY');
       return;
     } catch (error) {
-      logger.error(`Failed to initialize PAC proxy: ${error}`, 'PROXY');
+      logger.error(`Failed to initialize PAC proxy: ${sanitizeError(error)}`, 'PROXY');
     }
   }
 
@@ -360,7 +393,12 @@ export async function getAgentForUrl(url: string): Promise<ProxyAgent | undefine
             `PAC returned SOCKS proxy for ${url}: ${sanitizeProxyUrl(proxyUrl)}`,
             'PROXY'
           );
-          return new SocksProxyAgent(proxyUrl);
+          try {
+            return new SocksProxyAgent(proxyUrl);
+          } catch {
+            logger.warn(`Invalid PAC proxy URL "${sanitizeProxyUrl(proxyUrl)}"`, 'PROXY');
+            return undefined;
+          }
         }
 
         // Parse "PROXY host:port" (case-insensitive)
@@ -371,13 +409,19 @@ export async function getAgentForUrl(url: string): Promise<ProxyAgent | undefine
             `PAC returned HTTP proxy for ${url}: ${sanitizeProxyUrl(proxyUrl)}`,
             'PROXY'
           );
-          return new TunnelOnlyProxyAgent(proxyUrl);
+          try {
+            return new TunnelOnlyProxyAgent(proxyUrl);
+          } catch {
+            logger.warn(`Invalid PAC proxy URL "${sanitizeProxyUrl(proxyUrl)}"`, 'PROXY');
+            return undefined;
+          }
         }
       }
 
-      logger.debug(`PAC returned no usable proxy for ${url}: ${result}`, 'PROXY');
+      // The raw result can hold credentials that the patterns above did not parse.
+      logger.debug(`PAC returned no usable proxy for ${url}`, 'PROXY');
     } catch (error) {
-      logger.warn(`PAC evaluation failed for ${url}: ${error}`, 'PROXY');
+      logger.warn(`PAC evaluation failed for ${url}: ${sanitizeError(error)}`, 'PROXY');
     }
     return undefined;
   }
@@ -389,7 +433,7 @@ export async function getAgentForUrl(url: string): Promise<ProxyAgent | undefine
       logger.debug(`Using env proxy ${sanitizeProxyUrl(proxyUrl)} for ${url}`, 'PROXY');
       return type === 'socks' ? new SocksProxyAgent(proxyUrl) : new TunnelOnlyProxyAgent(proxyUrl);
     } catch (error) {
-      logger.error(`Invalid proxy URL "${proxyUrl}": ${error}`, 'PROXY');
+      logger.error(`Invalid proxy URL "${sanitizeProxyUrl(proxyUrl)}"`, 'PROXY');
       return undefined;
     }
   }

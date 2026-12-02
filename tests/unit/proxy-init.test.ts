@@ -153,6 +153,184 @@ function FindProxyForURL(u, h) { alert('line one\\nline two'); return "DIRECT"; 
   });
 });
 
+describe('proxy credentials in logs', () => {
+  let restoreEnv: () => void;
+
+  beforeEach(() => {
+    jest.resetModules();
+  });
+
+  afterEach(() => {
+    if (restoreEnv) restoreEnv();
+    jest.restoreAllMocks();
+  });
+
+  it.each([
+    ['SOCKS_PROXY', 'user:pass@h:1'],
+    ['SOCKS_PROXY', 'socks5://user:pass@h:1'],
+    ['SOCKS_PROXY', 'socks5://CORP\\user:pass@h:1'],
+    ['HTTPS_PROXY', 'http://user:p%40ss@h:1'],
+    ['HTTPS_PROXY', 'http://user:pass@[not-a-host'],
+    ['HTTPS_PROXY', 'http:/user:pass@h:1'],
+    ['HTTPS_PROXY', 'http://user:pa/ss@h:1'],
+    ['HTTPS_PROXY', 'http://user:pa?ss@h:1'],
+    ['HTTPS_PROXY', 'http://user:pa#ss@h:1'],
+  ])('%s=%s never logs the user or password', async (name, value) => {
+    restoreEnv = mockEnv({
+      ...NO_PROXY_ENV,
+      [name]: value,
+      LOG_LEVEL: '3',
+      LOG_TO_STDERR: 'true',
+      LOG_FILE: '',
+    });
+    const stderr = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+    const proxy = await import('../../src/lib/proxy-utils.js');
+    await proxy.initializeProxy(() => null);
+    await proxy.getAgentForUrl('https://public-api.wordpress.com');
+
+    const logged = stderr.mock.calls.map(([chunk]) => String(chunk)).join('');
+    expect(logged).toContain('***@');
+    expect(logged).not.toMatch(/CORP|user|pass|p%40ss|pa\/ss|pa\?ss|pa#ss/);
+  });
+
+  it.each([
+    // fetch rejects URLs with credentials or parse failures with an error that quotes them.
+    ['a PAC URL', 'https://alice:secret@pac.example/proxy.pac', 'DIRECT'],
+    ['a PAC URL without slashes', 'https:alice:secret@pac.example/proxy.pac', 'DIRECT'],
+    ['a PAC URL with backslashes', 'https:\\\\alice:secret@pac.example/proxy.pac', 'DIRECT'],
+    ['a PAC URL with a single slash', 'https:/alice:secret@[bad/p.pac', 'DIRECT'],
+    ['an unparseable PAC URL', '//alice:secret@pac.example/proxy.pac', 'DIRECT'],
+    [
+      'a PAC result it cannot parse',
+      'https://pac.example/proxy.pac',
+      'PROXY alice:super secret@h:8080',
+    ],
+  ])('never logs credentials in %s', async (_case, pacUrl, pacResult) => {
+    restoreEnv = mockEnv({
+      ...NO_PROXY_ENV,
+      USE_SYSTEM_PROXY: 'true',
+      LOG_LEVEL: '3',
+      LOG_TO_STDERR: 'true',
+      LOG_FILE: '',
+    });
+    const originalFetch = globalThis.fetch;
+    const pac = `function FindProxyForURL(u, h) { return "${pacResult}"; }`;
+    globalThis.fetch = jest.fn((input: string | URL | Request, init?: RequestInit) =>
+      String(input).includes('@') ? originalFetch(input, init) : Promise.resolve(new Response(pac))
+    ) as typeof fetch;
+    const stderr = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+    try {
+      const proxy = await import('../../src/lib/proxy-utils.js');
+      await proxy.initializeProxy(() => ({ pacUrl, socks: null }));
+      await proxy.getAgentForUrl('https://public-api.wordpress.com');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    const logged = stderr.mock.calls.map(([chunk]) => String(chunk)).join('');
+    expect(logged).toContain('PAC');
+    expect(logged).not.toMatch(/alice|secret|super/);
+  });
+
+  it('redacts credentials in PAC fetch errors, invalid PAC proxy URLs, and PAC evaluation errors', async () => {
+    restoreEnv = mockEnv({
+      ...NO_PROXY_ENV,
+      USE_SYSTEM_PROXY: 'true',
+      LOG_LEVEL: '3',
+      LOG_TO_STDERR: 'true',
+      LOG_FILE: '',
+    });
+    const originalFetch = globalThis.fetch;
+    const stderr = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+    try {
+      // 1. PAC fetch error quoting a credentialed redirect target
+      globalThis.fetch = jest.fn(() =>
+        Promise.reject(
+          new TypeError('redirect failed for https://alice:secret@other.example/proxy.pac')
+        )
+      ) as typeof fetch;
+      let proxy = await import('../../src/lib/proxy-utils.js');
+      await proxy.initializeProxy(() => ({
+        pacUrl: 'https://pac.example/proxy.pac',
+        socks: null,
+      }));
+
+      // 2. PAC result matching PROXY directive with invalid host + credentials
+      jest.resetModules();
+      globalThis.fetch = jest.fn(
+        async () =>
+          new Response(
+            'function FindProxyForURL(u, h) { return "PROXY alice:secret@[bad:8080"; }'
+          )
+      ) as typeof fetch;
+      proxy = await import('../../src/lib/proxy-utils.js');
+      await proxy.initializeProxy(() => ({
+        pacUrl: 'https://pac.example/proxy.pac',
+        socks: null,
+      }));
+      expect(await proxy.getAgentForUrl('https://public-api.wordpress.com')).toBeUndefined();
+
+      // 3. PAC evaluation throwing an error with a credentialed URL
+      jest.resetModules();
+      globalThis.fetch = jest.fn(
+        async () =>
+          new Response(
+            'function FindProxyForURL(u, h) { throw new Error("failed for http://alice:secret@h:8080"); }'
+          )
+      ) as typeof fetch;
+      proxy = await import('../../src/lib/proxy-utils.js');
+      await proxy.initializeProxy(() => ({
+        pacUrl: 'https://pac.example/proxy.pac',
+        socks: null,
+      }));
+      expect(await proxy.getAgentForUrl('https://public-api.wordpress.com')).toBeUndefined();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    const logged = stderr.mock.calls.map(([chunk]) => String(chunk)).join('');
+    expect(logged).toContain('Invalid PAC proxy URL "http://***@[bad:8080"');
+    expect(logged).toContain('https://***@other.example/proxy.pac');
+    expect(logged).toContain('http://***@h:8080');
+    expect(logged).not.toMatch(/alice|secret/);
+  });
+
+  it.each([
+    ['query string', 'https://pac.example/proxy.pac?token=topsecret', 'https://pac.example/proxy.pac?***'],
+    ['fragment', 'https://pac.example/proxy.pac#tok=topsecret', 'https://pac.example/proxy.pac#***'],
+  ])('redacts %s in PAC URLs', async (_kind, pacUrl, expectedLogged) => {
+    restoreEnv = mockEnv({
+      ...NO_PROXY_ENV,
+      USE_SYSTEM_PROXY: 'true',
+      LOG_LEVEL: '3',
+      LOG_TO_STDERR: 'true',
+      LOG_FILE: '',
+    });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = jest.fn(
+      async () => new Response('function FindProxyForURL(u, h) { return "DIRECT"; }')
+    ) as typeof fetch;
+    const stderr = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+    try {
+      const proxy = await import('../../src/lib/proxy-utils.js');
+      await proxy.initializeProxy(() => ({
+        pacUrl,
+        socks: null,
+      }));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    const logged = stderr.mock.calls.map(([chunk]) => String(chunk)).join('');
+    expect(logged).toContain(expectedLogged);
+    expect(logged).not.toContain('topsecret');
+  });
+});
+
 describe('env proxies without USE_SYSTEM_PROXY', () => {
   let restoreEnv: () => void;
 
