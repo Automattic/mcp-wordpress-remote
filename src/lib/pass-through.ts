@@ -69,6 +69,7 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
   let initError: Error | undefined;
   let session: Session | undefined;
   let recovering: Recovery | undefined;
+  const issuedSessions = new Map<string, string>();
   const endingSessions = new Map<string, Promise<void>>();
   let closing: Promise<void> | undefined;
   let shutdownSignal: AbortSignal | undefined;
@@ -253,6 +254,7 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
     if (ending) return ending;
     const attempt = remote.endSession(id, version, shutdownSignal).finally(() => {
       // Shutdown and recovery can both ask to end the same session.
+      issuedSessions.delete(id);
       if (!closing) endingSessions.delete(id);
     });
     endingSessions.set(id, attempt);
@@ -350,7 +352,18 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
   remote.onmessage = message => {
     const id = !('method' in message) && 'id' in message ? message.id : undefined;
     const active = id === undefined ? undefined : pending.get(id);
-    if (closing && !active?.internal) return;
+    if (active?.request.method === 'initialize' && 'result' in message) {
+      const version = message.result.protocolVersion;
+      if (active.issuedSessionId && typeof version === 'string')
+        issuedSessions.set(active.issuedSessionId, version);
+    }
+    if (closing && !active?.internal) {
+      if (active?.request.method === 'initialize') {
+        finish(active.request.id);
+        settleInit?.();
+      }
+      return;
+    }
     if (
       'error' in message &&
       message.error.code === -32005 &&
@@ -412,23 +425,24 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
       });
 
       unbindRequest();
-      settleInit?.();
-      // The recovery initialize can still return a session that needs to be ended.
       for (const id of pending.keys()) {
-        if (pending.get(id) !== recovering?.entry)
+        if (pending.get(id)?.request.method !== 'initialize')
           finish(id)?.reject?.(new Error('WordPress connection closed'));
       }
       if (session) void endSession(session.id, session.version);
-      const candidate = recovering?.entry.issuedSessionId;
-      if (candidate && recovering) void endSession(candidate, recovering.version);
+      for (const [id, version] of issuedSessions) void endSession(id, version);
       try {
         await Promise.race([
-          Promise.all([...endingSessions.values(), recovering?.done?.catch(() => {})]),
+          (async () => {
+            await Promise.all([init, recovering?.done?.catch(() => {})]);
+            await Promise.all(endingSessions.values());
+          })(),
           deadlineReached,
         ]);
       } finally {
         clearTimeout(timer);
         deadline.abort();
+        settleInit?.();
         for (const id of pending.keys()) {
           finish(id)?.reject?.(new Error('WordPress connection closed'));
         }
@@ -448,9 +462,11 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
     entry.responseStarted = true;
     if (issuedSessionId) {
       entry.issuedSessionId = issuedSessionId;
-      // WordPress allocates the slot before the initialize body arrives.
-      if (closing && recovering?.entry === entry)
-        void endSession(issuedSessionId, recovering.version);
+      const version = entry.request.params?.protocolVersion;
+      if (typeof version === 'string') {
+        issuedSessions.set(issuedSessionId, version);
+        if (closing) void endSession(issuedSessionId, version);
+      }
     }
   };
   return { close, fail, observeResponse };

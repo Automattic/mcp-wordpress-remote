@@ -719,6 +719,30 @@ describe('built proxy pass-through', () => {
     });
   });
 
+  it('deletes the initial session when stdin closes after headers but before the body', async () => {
+    const progress = { jsonrpc: '2.0', method: 'notifications/progress', params: { progress: 1 } };
+    respond = (_req, res) => {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Mcp-Session-Id': 'unfinished-initial',
+      });
+      res.write(`data: ${JSON.stringify(progress)}\n\n`);
+    };
+    client.send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: initialize() });
+    await client.next(message => message.method === progress.method);
+    const exited = once(client.process, 'exit', { signal: AbortSignal.timeout(2500) });
+    client.process.stdin!.end();
+    expect(await exited).toEqual([0, null]);
+    expect(received.filter(({ method }) => method === 'DELETE')).toMatchObject([
+      {
+        headers: {
+          'mcp-session-id': 'unfinished-initial',
+          'mcp-protocol-version': '2025-11-25',
+        },
+      },
+    ]);
+  });
+
   it('deletes the replacement session when recovery initialize answers after stdin EOF', async () => {
     let replyToRecovery!: () => void;
     const recoveryStarted = new Promise<void>(ready => {
