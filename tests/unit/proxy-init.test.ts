@@ -190,8 +190,11 @@ describe('proxy credentials in logs', () => {
   });
 
   it.each([
-    // fetch rejects this URL with an error that quotes it.
+    // fetch rejects URLs with credentials or parse failures with an error that quotes them.
     ['a PAC URL', 'https://alice:secret@pac.example/proxy.pac', 'DIRECT'],
+    ['a PAC URL without slashes', 'https:alice:secret@pac.example/proxy.pac', 'DIRECT'],
+    ['a PAC URL with backslashes', 'https:\\\\alice:secret@pac.example/proxy.pac', 'DIRECT'],
+    ['an unparseable PAC URL', '//alice:secret@pac.example/proxy.pac', 'DIRECT'],
     [
       'a PAC result it cannot parse',
       'https://pac.example/proxy.pac',

@@ -211,20 +211,29 @@ function pacAlert(message: unknown = ''): void {
 }
 
 async function loadPacResolver(pacUrl: string, signal: AbortSignal): Promise<PacResolverFn> {
-  if (!pacUrl.toLowerCase().startsWith('https:')) {
+  // Parse with the same WHATWG URL parser fetch uses, so non-standard forms
+  // (e.g. `https:user:pass@host`, backslashes, or unparseable URLs) cannot
+  // bypass the credential check and reach fetch, whose error quotes the URL.
+  let parsedPacUrl: URL;
+  try {
+    parsedPacUrl = new URL(pacUrl);
+  } catch {
+    throw new Error(`Invalid PAC URL "${sanitizeProxyUrl(pacUrl)}"`);
+  }
+
+  if (parsedPacUrl.username || parsedPacUrl.password) {
+    throw new Error('PAC URLs with a user name or password are not supported');
+  }
+
+  if (parsedPacUrl.protocol !== 'https:') {
     logger.warn(
       `PAC file ${sanitizeProxyUrl(pacUrl)} is not fetched over HTTPS; anyone on the network path can change it`,
       'PROXY'
     );
   }
 
-  // fetch rejects a URL with credentials, and its error quotes the whole URL.
-  if (/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(pacUrl)) {
-    throw new Error('PAC URLs with a user name or password are not supported');
-  }
-
   // Fetch PAC file directly (not through proxy)
-  const response = await fetch(pacUrl, { signal });
+  const response = await fetch(parsedPacUrl.href, { signal });
   if (!response.ok) {
     throw new Error(`PAC request failed with HTTP ${response.status}`);
   }
