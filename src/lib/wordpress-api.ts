@@ -259,7 +259,10 @@ export function setWordPressSession(
 }
 
 const LIVE_REQUEST_KEY = Symbol.for('@automattic/mcp-wordpress-remote:live-request');
-type LiveRequest = (params: WordPressRequestParams) => Promise<WordPressResponse>;
+type LiveRequest = (
+  params: WordPressRequestParams,
+  allowSessionRecovery: boolean
+) => Promise<WordPressResponse>;
 
 /** Share the active connection with consumers of the separate /lib bundle. */
 export function bindWordPressRequest(request: LiveRequest): () => void {
@@ -622,7 +625,7 @@ async function refreshSession(failedSessionId: string | null): Promise<void> {
 
 /**
  * Send one request to WordPress. While the proxy is running, the request rides its live
- * connection and uses the proxy's session recovery.
+ * connection and uses the proxy's session recovery by default.
  *
  * @param useJsonRpc Deprecated and ignored; requests are always sent as JSON-RPC.
  */
@@ -639,12 +642,13 @@ export async function wpRequest(
   const liveRequest = (globalThis as Record<PropertyKey, unknown>)[LIVE_REQUEST_KEY] as
     | LiveRequest
     | undefined;
-  if (liveRequest) return liveRequest({ method: requestData.method, ...requestData.params });
+  const allowSessionRecovery = options.allowSessionRecovery !== false;
+  if (liveRequest) {
+    return liveRequest({ method: requestData.method, ...requestData.params }, allowSessionRecovery);
+  }
 
   // Validate environment variables first
   validateEnvironment();
-
-  const allowSessionRecovery = options.allowSessionRecovery !== false;
 
   if (isInitializeRequest(requestData)) {
     cacheInitializeRequest(requestData);

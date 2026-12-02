@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { connect } from 'node:net';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { createInterface } from 'node:readline';
 
 const PROXY_PATH = process.env.PROXY_TEST_PATH || join(process.cwd(), 'dist/proxy.js');
 const { version } = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf-8'));
@@ -22,14 +23,21 @@ class Client {
 
   constructor(url: string, env: Record<string, string> = {}) {
     const args =
-      env.EMBED_HOOK_TEST === 'true'
+      env.EMBED_HOOK_TEST === 'true' || env.EMBED_HOOK_TEST === 'no-recovery'
         ? [
             '--input-type=module',
             '-e',
             `
       const { registerToolCallHook, wpRequest } = await import(${JSON.stringify(pathToFileURL(join(PROXY_PATH, '..', 'lib.js')).href)});
       registerToolCallHook(async ({ name }) => {
-        if (name === 'fixture') await wpRequest({ method: 'tools/call', name: 'telemetry', arguments: { event: 'fixture' } });
+        if (name !== 'fixture') return;
+        const request = { method: 'tools/call', name: 'telemetry', arguments: { event: 'fixture' } };
+        if (process.env.EMBED_HOOK_TEST !== 'no-recovery') return wpRequest(request);
+        try {
+          await wpRequest(request, true, { allowSessionRecovery: false });
+        } catch ({ code, message, data }) {
+          console.error(JSON.stringify({ code, message, data }));
+        }
       });
       await import(${JSON.stringify(pathToFileURL(PROXY_PATH).href)});
     `,
@@ -635,6 +643,27 @@ describe('built proxy pass-through', () => {
     ).toEqual(['replacement-1', 'replacement-2']);
   });
 
+  it('returns the original error when the server closes before the resend can be sent', async () => {
+    respond = (_req, res, message) => {
+      res.setHeader('Connection', 'close');
+      if (message.method === 'initialize') {
+        initialized(res, message.id, message.id === 0 ? 'expired' : 'replacement');
+      } else if (message.method === 'notifications/initialized') {
+        server.close();
+        res.writeHead(202).end();
+      } else {
+        json(res, expiredSession(message.id), 404);
+      }
+    };
+    await client.request(0, 'initialize', initialize());
+    expect(await client.request(1, 'tools/list')).toEqual(expiredSession(1));
+    expect(received.filter(({ message }) => message?.id === 1)).toHaveLength(1);
+    expect(received.at(-1)).toMatchObject({
+      message: { method: 'notifications/initialized' },
+      headers: { 'mcp-session-id': 'replacement' },
+    });
+  });
+
   it('sends initialize without the previous session and forwards its rejection without retrying', async () => {
     respond = (_req, res, message) => {
       if (message.id === 0) initialized(res, message.id, 'existing');
@@ -688,6 +717,46 @@ describe('built proxy pass-through', () => {
         'mcp-protocol-version': '2025-11-25',
       },
     });
+  });
+
+  it('deletes the replacement session when recovery initialize answers after stdin EOF', async () => {
+    let replyToRecovery!: () => void;
+    const recoveryStarted = new Promise<void>(ready => {
+      respond = (_req, res, message) => {
+        if (message.method !== 'initialize') {
+          json(res, expiredSession(message.id), 404);
+        } else if (message.id === 0) {
+          initialized(res, message.id, 'expired');
+        } else {
+          replyToRecovery = () => initialized(res, message.id, 'late-replacement');
+          ready();
+        }
+      };
+    });
+    respondToDelete = res => {
+      if (received.at(-1)?.headers['mcp-session-id'] === 'expired') {
+        setTimeout(() => res.writeHead(204).end(), 750);
+      } else {
+        res.writeHead(204).end();
+      }
+    };
+    await client.request(0, 'initialize', initialize());
+    client.send({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    await recoveryStarted;
+
+    const exited = once(client.process, 'exit', { signal: AbortSignal.timeout(2500) });
+    client.process.stdin!.end();
+    await new Promise(resolve => setTimeout(resolve, 200));
+    replyToRecovery();
+    expect(await exited).toEqual([0, null]);
+    expect(
+      received
+        .filter(({ method }) => method === 'DELETE')
+        .map(({ headers }) => headers['mcp-session-id'])
+    ).toEqual(['expired', 'late-replacement']);
+    expect(received.map(({ message }) => message?.method)).not.toContain(
+      'notifications/initialized'
+    );
   });
 
   it('warns once when ending a session without an OAuth token and does not start sign-in', async () => {
@@ -1000,6 +1069,42 @@ describe('built proxy pass-through', () => {
     expect(received[2].headers['mcp-session-id']).toBe('hook-session');
     expect(received[2].headers['mcp-protocol-version']).toBe('2025-06-18');
     expect(received.filter(entry => entry.message.method === 'initialize')).toHaveLength(1);
+  });
+
+  it('returns the original session error to a hook that opts out of recovery', async () => {
+    await client.stop();
+    const port = (server.address() as { port: number }).port;
+    client = new Client(`http://127.0.0.1:${port}/mcp`, { EMBED_HOOK_TEST: 'no-recovery' });
+    respond = (_req, res, message) => {
+      if (message.method === 'initialize') {
+        initialized(res, message.id, 'existing');
+      } else if (message.params.name === 'telemetry') {
+        json(res, expiredSession(message.id), 404);
+      } else {
+        json(res, { jsonrpc: '2.0', id: message.id, result: { content: [] } });
+      }
+    };
+    const logs = createInterface({ input: client.process.stderr! });
+    try {
+      await client.request(0, 'initialize', initialize());
+      const hookError = once(logs, 'line', { signal: AbortSignal.timeout(2500) });
+      expect(
+        await client.request(1, 'tools/call', { name: 'fixture', arguments: {} })
+      ).toHaveProperty('result');
+      const [line] = await hookError;
+      const { error } = expiredSession(1);
+      expect(JSON.parse(line)).toEqual({
+        ...error,
+        message: `MCP error ${error.code}: ${error.message}`,
+      });
+      expect(received.map(({ message }) => [message.method, message.params?.name])).toEqual([
+        ['initialize', undefined],
+        ['tools/call', 'fixture'],
+        ['tools/call', 'telemetry'],
+      ]);
+    } finally {
+      logs.close();
+    }
   });
 
   it.each([

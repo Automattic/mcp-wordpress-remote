@@ -17,7 +17,7 @@ export const CLIENT_INFO_META = 'io.modelcontextprotocol/clientInfo';
 /** Methods whose 2026 HTTP requests carry an `Mcp-Name` header. */
 const NAMED_METHODS = new Set(['tools/call', 'resources/read', 'prompts/get']);
 const SESSION_HEADER = 'Mcp-Session-Id';
-const SESSION_END_TIMEOUT_MS = 1500;
+export const SESSION_END_TIMEOUT_MS = 1500;
 const CONNECTION_SETUP_ERRORS = new Set([
   'ENOTFOUND',
   'EAI_AGAIN',
@@ -43,7 +43,7 @@ interface HeaderParam {
 
 export type WordPressTransport = StreamableHTTPClientTransport & {
   setSessionId(id: string | undefined): void;
-  endSession(id: string, version: string): Promise<void>;
+  endSession(id: string, version: string, deadline?: AbortSignal): Promise<void>;
   /** Abandon an in-flight request by closing its response stream (2026 HTTP cancellation). */
   cancelRequest(id: string | number): void;
   /** Learn `x-mcp-header` annotations from a `tools/list` result. */
@@ -343,7 +343,9 @@ export function createWordPressTransport(
     setSessionId(id: string | undefined) {
       sessionHeaders.set(SESSION_HEADER, id ?? '');
     },
-    async endSession(id: string, version: string) {
+    async endSession(id: string, version: string, deadline?: AbortSignal) {
+      const signal = deadline ?? AbortSignal.timeout(SESSION_END_TIMEOUT_MS);
+      if (signal.aborted) return;
       // An abandoned session can end while the bridge is still using another session.
       const cleanup = new StreamableHTTPClientTransport(endpoint, {
         sessionId: id,
@@ -351,7 +353,7 @@ export function createWordPressTransport(
       });
       cleanup.setProtocolVersion(version);
       await cleanup.start();
-      let timer: ReturnType<typeof setTimeout> | undefined;
+      let abort: (() => void) | undefined;
       try {
         const ended = await Promise.race([
           cleanup.terminateSession().then(
@@ -359,12 +361,14 @@ export function createWordPressTransport(
             () => false
           ),
           new Promise<false>(resolve => {
-            timer = setTimeout(() => resolve(false), SESSION_END_TIMEOUT_MS);
+            abort = () => resolve(false);
+            if (signal.aborted) abort();
+            else signal.addEventListener('abort', abort, { once: true });
           }),
         ]);
         if (!ended) logger.warn('WordPress session could not be ended', 'SESSION');
       } finally {
-        clearTimeout(timer);
+        if (abort) signal.removeEventListener('abort', abort);
         await cleanup.close();
       }
     },
