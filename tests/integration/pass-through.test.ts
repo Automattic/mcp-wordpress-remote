@@ -4,11 +4,14 @@ import { once } from 'node:events';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { connect } from 'node:net';
+import { readFileSync } from 'node:fs';
 
 const PROXY_PATH = process.env.PROXY_TEST_PATH || join(process.cwd(), 'dist/proxy.js');
+const { version } = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf-8'));
+const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** The client's product from `clientInfo`, then this proxy's product. */
 const userAgent = (client: string) =>
-  new RegExp(`^${client.replace(/\./g, '\\.')} mcp-wordpress-remote/\\d+\\.\\d+\\.\\d+$`);
+  new RegExp(`^${escape(client)} mcp-wordpress-remote/${escape(version)}$`);
 
 class Client {
   readonly process: ChildProcess;
