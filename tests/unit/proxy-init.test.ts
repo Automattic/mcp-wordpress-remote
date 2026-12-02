@@ -227,6 +227,70 @@ describe('proxy credentials in logs', () => {
     expect(logged).toContain('PAC');
     expect(logged).not.toMatch(/alice|secret|super/);
   });
+
+  it('redacts credentials in PAC fetch errors, invalid PAC proxy URLs, and PAC evaluation errors', async () => {
+    restoreEnv = mockEnv({
+      ...NO_PROXY_ENV,
+      USE_SYSTEM_PROXY: 'true',
+      LOG_LEVEL: '3',
+      LOG_TO_STDERR: 'true',
+      LOG_FILE: '',
+    });
+    const originalFetch = globalThis.fetch;
+    const stderr = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+    try {
+      // 1. PAC fetch error quoting a credentialed redirect target
+      globalThis.fetch = jest.fn(() =>
+        Promise.reject(
+          new TypeError('redirect failed for https://alice:secret@other.example/proxy.pac')
+        )
+      ) as typeof fetch;
+      let proxy = await import('../../src/lib/proxy-utils.js');
+      await proxy.initializeProxy(() => ({
+        pacUrl: 'https://pac.example/proxy.pac',
+        socks: null,
+      }));
+
+      // 2. PAC result matching PROXY directive with invalid host + credentials
+      jest.resetModules();
+      globalThis.fetch = jest.fn(
+        async () =>
+          new Response(
+            'function FindProxyForURL(u, h) { return "PROXY alice:secret@[bad:8080"; }'
+          )
+      ) as typeof fetch;
+      proxy = await import('../../src/lib/proxy-utils.js');
+      await proxy.initializeProxy(() => ({
+        pacUrl: 'https://pac.example/proxy.pac',
+        socks: null,
+      }));
+      expect(await proxy.getAgentForUrl('https://public-api.wordpress.com')).toBeUndefined();
+
+      // 3. PAC evaluation throwing an error with a credentialed URL
+      jest.resetModules();
+      globalThis.fetch = jest.fn(
+        async () =>
+          new Response(
+            'function FindProxyForURL(u, h) { throw new Error("failed for http://alice:secret@h:8080"); }'
+          )
+      ) as typeof fetch;
+      proxy = await import('../../src/lib/proxy-utils.js');
+      await proxy.initializeProxy(() => ({
+        pacUrl: 'https://pac.example/proxy.pac',
+        socks: null,
+      }));
+      expect(await proxy.getAgentForUrl('https://public-api.wordpress.com')).toBeUndefined();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    const logged = stderr.mock.calls.map(([chunk]) => String(chunk)).join('');
+    expect(logged).toContain('Invalid PAC proxy URL "http://***@[bad:8080"');
+    expect(logged).toContain('https://***@other.example/proxy.pac');
+    expect(logged).toContain('http://***@h:8080');
+    expect(logged).not.toMatch(/alice|secret/);
+  });
 });
 
 describe('env proxies without USE_SYSTEM_PROXY', () => {

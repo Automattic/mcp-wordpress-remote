@@ -103,6 +103,22 @@ function sanitizeProxyUrl(url: string): string {
 }
 
 /**
+ * Format an error for logging while redacting credentials in any embedded URLs.
+ */
+function sanitizeError(error: unknown): string {
+  const text =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'object' &&
+          error !== null &&
+          'message' in error &&
+          typeof error.message === 'string'
+        ? error.message
+        : String(error);
+  return text.includes('@') ? text.replace(/\S+@\S*/g, token => sanitizeProxyUrl(token)) : text;
+}
+
+/**
  * Check if URL should bypass proxy based on NO_PROXY/no_proxy env var
  *
  * Supports:
@@ -314,7 +330,7 @@ async function doInitializeProxy(detectMacOs: MacOsProxyDetector): Promise<void>
       logger.info(`PAC proxy initialized from ${sanitizeProxyUrl(macProxy.pacUrl)}`, 'PROXY');
       return;
     } catch (error) {
-      logger.error(`Failed to initialize PAC proxy: ${error}`, 'PROXY');
+      logger.error(`Failed to initialize PAC proxy: ${sanitizeError(error)}`, 'PROXY');
     }
   }
 
@@ -372,7 +388,12 @@ export async function getAgentForUrl(url: string): Promise<ProxyAgent | undefine
             `PAC returned SOCKS proxy for ${url}: ${sanitizeProxyUrl(proxyUrl)}`,
             'PROXY'
           );
-          return new SocksProxyAgent(proxyUrl);
+          try {
+            return new SocksProxyAgent(proxyUrl);
+          } catch {
+            logger.warn(`Invalid PAC proxy URL "${sanitizeProxyUrl(proxyUrl)}"`, 'PROXY');
+            return undefined;
+          }
         }
 
         // Parse "PROXY host:port" (case-insensitive)
@@ -383,14 +404,19 @@ export async function getAgentForUrl(url: string): Promise<ProxyAgent | undefine
             `PAC returned HTTP proxy for ${url}: ${sanitizeProxyUrl(proxyUrl)}`,
             'PROXY'
           );
-          return new TunnelOnlyProxyAgent(proxyUrl);
+          try {
+            return new TunnelOnlyProxyAgent(proxyUrl);
+          } catch {
+            logger.warn(`Invalid PAC proxy URL "${sanitizeProxyUrl(proxyUrl)}"`, 'PROXY');
+            return undefined;
+          }
         }
       }
 
       // The raw result can hold credentials that the patterns above did not parse.
       logger.debug(`PAC returned no usable proxy for ${url}`, 'PROXY');
     } catch (error) {
-      logger.warn(`PAC evaluation failed for ${url}: ${error}`, 'PROXY');
+      logger.warn(`PAC evaluation failed for ${url}: ${sanitizeError(error)}`, 'PROXY');
     }
     return undefined;
   }
