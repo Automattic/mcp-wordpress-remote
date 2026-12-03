@@ -6,7 +6,11 @@ import { proxyFetch } from './fetch-utils.js';
 import { recoverOAuthAuthorization, getRequestUrl, getWordPressHeaders } from './wordpress-api.js';
 import { parseWWWAuthenticateHeader } from './mcp-oauth-utils.js';
 import { APIError } from './oauth-types.js';
-import { extractNetworkErrorCode, extractNetworkErrorMessage } from './error-utils.js';
+import {
+  extractNetworkErrorCode,
+  extractNetworkErrorMessage,
+  MCP_SESSION_NOT_FOUND_ERROR_CODE,
+} from './error-utils.js';
 import { logger } from './utils.js';
 
 /** Request `_meta` key that carries the protocol version on 2026 stateless requests. */
@@ -42,7 +46,9 @@ interface HeaderParam {
 }
 
 export type WordPressTransport = StreamableHTTPClientTransport & {
+  /** Set the session ID used for subsequent HTTP requests. */
   setSessionId(id: string | undefined): void;
+  /** Try DELETE until the given deadline or 1.5 seconds, warning on failure without rejecting. */
   endSession(id: string, version: string, deadline?: AbortSignal): Promise<void>;
   /** Abandon an in-flight request by closing its response stream (2026 HTTP cancellation). */
   cancelRequest(id: string | number): void;
@@ -89,25 +95,20 @@ function valueAtPath(value: unknown, path: string[]): unknown {
 /** Keep auth and HTTP framing outside the messages being forwarded. */
 export function createWordPressTransport(
   onFailure: (message: JSONRPCMessage | undefined, error: Error, failure: RequestFailure) => void,
-  onResponse?: (id: string | number, issuedSessionId: string | undefined) => void
+  onResponse?: (id: string | number, issuedSessionId?: string, sessionRejected?: boolean) => void
 ): WordPressTransport {
   const inflight = new Map<string | number, () => void>();
   const toolHeaders = new Map<string, HeaderParam[]>();
   const scopeAttempts = new Set<string>();
   const scopeCounts = new Map<string, number>();
-  // Use only the session accepted by the bridge, even if an unfinished handshake returned a new ID.
+  // The SDK applies requestInit.headers after its stored session ID. Use the ID accepted by the bridge.
   const sessionHeaders = new Headers({ [SESSION_HEADER]: '' });
   const requestHeaders = async (
     message: JSONRPCMessage | undefined,
     init: RequestInit | undefined,
-    retried: boolean
+    options: { allowUnauthenticated: boolean; interactiveAuth?: boolean }
   ) => {
-    const headers = new Headers(
-      await getWordPressHeaders(message, {
-        allowUnauthenticated: !retried,
-        interactiveAuth: init?.method !== 'DELETE',
-      })
-    );
+    const headers = new Headers(await getWordPressHeaders(message, options));
     // The transport owns session/framing headers; configuration cannot replace them.
     new Headers(init?.headers).forEach((value, name) => headers.set(name, value));
     if (
@@ -174,7 +175,7 @@ export function createWordPressTransport(
     };
 
     try {
-      const headers = await requestHeaders(message, init, retried);
+      const headers = await requestHeaders(message, init, { allowUnauthenticated: !retried });
       // Start the deadline after authentication: an interactive OAuth login must not
       // count against it. The GET stream and subscriptions/listen are long-lived by design.
       if (init?.method !== 'GET' && request?.method !== 'subscriptions/listen') {
@@ -308,6 +309,14 @@ export function createWordPressTransport(
         } catch {}
         // The SDK otherwise discards JSON-RPC errors carried by non-2xx HTTP statuses.
         if (rpc && 'error' in rpc) {
+          if (
+            request &&
+            rpc.id === request.id &&
+            rpc.error.code === MCP_SESSION_NOT_FOUND_ERROR_CODE &&
+            headers.has(SESSION_HEADER)
+          ) {
+            onResponse?.(request.id, undefined, true);
+          }
           return new Response(JSON.stringify(rpc), {
             headers: { 'Content-Type': 'application/json' },
           });
@@ -330,7 +339,10 @@ export function createWordPressTransport(
     }
   };
   const deleteFetch: FetchLike = async (url, init) => {
-    const headers = await requestHeaders(undefined, init, false);
+    const headers = await requestHeaders(undefined, init, {
+      allowUnauthenticated: true,
+      interactiveAuth: false,
+    });
     init?.signal?.throwIfAborted();
     return proxyFetch(String(url), { ...init, headers });
   };

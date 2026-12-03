@@ -134,14 +134,19 @@ function initialize(version = '2025-11-25') {
   };
 }
 
-function initialized(res: ServerResponse, id: number | string, session: string) {
+function initialized(
+  res: ServerResponse,
+  id: number | string,
+  session: string,
+  protocolVersion = '2025-11-25'
+) {
   json(
     res,
     {
       jsonrpc: '2.0',
       id,
       result: {
-        protocolVersion: '2025-11-25',
+        protocolVersion,
         serverInfo: { name: 'fixture', version: '1' },
         capabilities: {},
       },
@@ -376,50 +381,101 @@ describe('built proxy pass-through', () => {
     expect(client.stderr.indexOf('Forwarding client message: tools/list')).toBeGreaterThan(settled);
   });
 
-  it('replays the original handshake and sends the failed request once on the new session', async () => {
-    respond = (req, res, message) => {
+  it.each([400, 404])(
+    'replays the original handshake and resends once after HTTP %i',
+    async status => {
+      respond = (req, res, message) => {
+        if (message.method === 'initialize') {
+          initialized(res, message.id, message.id === 0 ? 'expired' : 'replacement');
+        } else if (message.method === 'notifications/initialized') {
+          res.writeHead(202).end();
+        } else if (req.headers['mcp-session-id'] === 'expired') {
+          json(res, expiredSession(message.id), status);
+        } else {
+          json(res, { jsonrpc: '2.0', id: message.id, result: { content: [] } });
+        }
+      };
+      const params = initialize();
+      const initial = await client.request(0, 'initialize', params);
+      expect(initial.result.protocolVersion).toBe('2025-11-25');
+      const callParams = {
+        name: 'fixture',
+        arguments: { note: 'preserve' },
+        _meta: { extra: true },
+      };
+      expect(await client.request(1, 'tools/call', callParams)).toEqual({
+        jsonrpc: '2.0',
+        id: 1,
+        result: { content: [] },
+      });
+      expect(
+        received.map(({ message, headers }) => [message.method, headers['mcp-session-id']])
+      ).toEqual([
+        ['initialize', undefined],
+        ['tools/call', 'expired'],
+        ['initialize', undefined],
+        ['notifications/initialized', 'replacement'],
+        ['tools/call', 'replacement'],
+      ]);
+      expect(received[2].message.params).toEqual(params);
+      expect(received[4].message).toEqual(received[1].message);
+      expect(received[4].headers['mcp-protocol-version']).toBe(initial.result.protocolVersion);
+      await client.stop();
+      const deletes = received.filter(({ method }) => method === 'DELETE');
+      expect(deletes.map(({ headers }) => headers['mcp-session-id']).sort()).toEqual([
+        'expired',
+        'replacement',
+      ]);
+      expect(deletes.every(({ headers }) => headers['mcp-protocol-version'] === '2025-11-25')).toBe(
+        true
+      );
+    }
+  );
+
+  it.each([
+    ['HTTP 200', 200, undefined],
+    ['a stateless request', 404, { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' }],
+  ] as const)('forwards a session error without resending on %s', async (_label, status, meta) => {
+    let attempts = 0;
+    respond = (_req, res, message) => {
       if (message.method === 'initialize') {
         initialized(res, message.id, message.id === 0 ? 'expired' : 'replacement');
       } else if (message.method === 'notifications/initialized') {
         res.writeHead(202).end();
-      } else if (req.headers['mcp-session-id'] === 'expired') {
-        json(res, expiredSession(message.id), 404);
+      } else if (++attempts === 1) {
+        json(res, expiredSession(message.id), status);
       } else {
-        json(res, { jsonrpc: '2.0', id: message.id, result: { content: [] } });
+        json(res, { jsonrpc: '2.0', id: message.id, result: { tools: [] } });
       }
     };
-    const params = initialize();
-    const initial = await client.request(0, 'initialize', params);
-    expect(initial.result.protocolVersion).toBe('2025-11-25');
-    const callParams = { name: 'fixture', arguments: { note: 'preserve' }, _meta: { extra: true } };
-    expect(await client.request(1, 'tools/call', callParams)).toEqual({
-      jsonrpc: '2.0',
-      id: 1,
-      result: { content: [] },
-    });
-    expect(
-      received.map(({ message, headers }) => [message.method, headers['mcp-session-id']])
-    ).toEqual([
-      ['initialize', undefined],
-      ['tools/call', 'expired'],
-      ['initialize', undefined],
-      ['notifications/initialized', 'replacement'],
-      ['tools/call', 'replacement'],
-    ]);
-    expect(received[2].message.params).toEqual(params);
-    expect(received[4].message).toEqual(received[1].message);
-    expect(received[4].headers['mcp-protocol-version']).toBe(initial.result.protocolVersion);
-    await client.stop();
-    expect(received).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          method: 'DELETE',
-          headers: expect.objectContaining({
-            'mcp-session-id': 'replacement',
-            'mcp-protocol-version': '2025-11-25',
-          }),
-        }),
-      ])
+    await client.request(0, 'initialize', initialize());
+    expect(await client.request(1, 'tools/list', { _meta: meta })).toEqual(expiredSession(1));
+    expect(attempts).toBe(1);
+    expect(received).toHaveLength(2);
+  });
+
+  it.each([
+    ['a different protocol version', 'replacement', '2025-06-18'],
+    ['the same session ID', 'expired', '2025-11-25'],
+  ])('refuses a replacement with %s', async (_label, session, version) => {
+    let attempts = 0;
+    respond = (_req, res, message) => {
+      if (message.method === 'initialize') {
+        if (message.id === 0) initialized(res, message.id, 'expired');
+        else initialized(res, message.id, session, version);
+      } else if (message.method === 'notifications/initialized') {
+        res.writeHead(202).end();
+      } else if (++attempts === 1) {
+        json(res, expiredSession(message.id), 404);
+      } else {
+        json(res, { jsonrpc: '2.0', id: message.id, result: { tools: [] } });
+      }
+    };
+    await client.request(0, 'initialize', initialize());
+    expect(await client.request(1, 'tools/list')).toEqual(expiredSession(1));
+    expect(attempts).toBe(1);
+    expect(received.map(({ message }) => message?.method)).not.toContain(
+      'notifications/initialized'
     );
   });
 
@@ -643,6 +699,9 @@ describe('built proxy pass-through', () => {
     await client.request(0, 'initialize', initialize());
     expect(await client.request(1, 'tools/list')).toEqual(expiredSession(1));
     expect(await client.request(2, 'tools/list')).toEqual(expiredSession(2));
+    expect(received.find(({ message }) => message?.id === 2)?.headers['mcp-session-id']).toBe(
+      'expired'
+    );
     expect(
       received
         .filter(({ method }) => method === 'DELETE')

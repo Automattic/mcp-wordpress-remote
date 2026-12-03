@@ -8,7 +8,13 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { CONFIG, MCP_WORDPRESS_REMOTE_VERSION } from './config.js';
 import { APIError } from './oauth-types.js';
-import { apiErrorToMcpError, describeConnectionError, isTimeoutCode } from './error-utils.js';
+import {
+  apiErrorToMcpError,
+  describeConnectionError,
+  isTimeoutCode,
+  MCP_SESSION_NOT_FOUND_ERROR_CODE,
+  MCP_TIMEOUT_ERROR_CODE,
+} from './error-utils.js';
 import { runToolCallHooks } from './tool-call-hooks.js';
 import { bindWordPressRequest, setWordPressSession } from './wordpress-api.js';
 import {
@@ -22,23 +28,23 @@ import { setClientInfo } from './fetch-utils.js';
 import { WordPressRequestParams, WordPressResponse } from './types.js';
 import { logger } from './utils.js';
 
-type SessionHeaders = {
+type Session = {
   id: string;
   version: string;
-};
-
-type Session = SessionHeaders & {
   initialize: JSONRPCRequest;
   recovery?: Promise<void>;
 };
 
 type Pending = {
   request: JSONRPCRequest;
+  // Only session-bound, eligible requests can start recovery.
   session?: Session;
+  // A resend retains its initial error until WordPress confirms what happened.
   originalError?: JSONRPCError;
   internal?: boolean;
   cancelled?: boolean;
   responseStarted?: boolean;
+  sessionRejected?: boolean;
   issuedSessionId?: string;
   responseTimer?: ReturnType<typeof setTimeout>;
   resolve?: (result: WordPressResponse) => void;
@@ -56,6 +62,11 @@ const asRequest = (message: JSONRPCMessage | undefined): JSONRPCRequest | undefi
 /** 2026 stateless requests carry their protocol version in `_meta`. */
 const isStateless = (message: JSONRPCMessage): boolean =>
   'method' in message && typeof message.params?._meta?.[PROTOCOL_VERSION_META] === 'string';
+
+function failureReason(error: unknown): string {
+  if (error instanceof APIError && error.statusCode) return `HTTP ${error.statusCode}`;
+  return error instanceof Error ? error.message : String(error);
+}
 
 /**
  * Forward messages, correlate hook requests and recover expired WordPress sessions.
@@ -112,6 +123,9 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
     }
     const entry = finish(message.id);
     if (!entry) return;
+    // Handle a resend or internal initialize before the client's initialize fallback.
+    if (entry.originalError)
+      logger.warn('WordPress request resend failed', 'SESSION', failureReason(error));
     if (entry.originalError && (failure === 'not-sent' || (!failure && !entry.responseStarted))) {
       deliver(entry, entry.originalError);
       return;
@@ -155,7 +169,7 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
     const clientError =
       incompleteResend && !(error instanceof APIError && isTimeoutCode(error.code))
         ? new McpError(
-            -32001,
+            MCP_TIMEOUT_ERROR_CODE,
             'WordPress did not return a complete response to the resent request',
             parts?.data
           )
@@ -313,7 +327,7 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
             // Late responses from this session share its failed attempt. New calls can try again.
             if (!closing) {
               if (session === expired) session = { ...expired, recovery: undefined };
-              logger.warn('WordPress session recovery failed', 'SESSION');
+              logger.warn('WordPress session recovery failed', 'SESSION', failureReason(error));
             }
             throw error;
           })
@@ -326,6 +340,7 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
       if (closing || pending.get(entry.request.id) !== entry) return;
       if (!session || entry.cancelled) throw new Error('WordPress request cannot be retried');
       entry.responseStarted = false;
+      entry.sessionRejected = false;
       await forwardDuringRecovery(entry, CONFIG.WP_API_TIMEOUT);
     } catch {
       if (pending.get(entry.request.id) === entry) {
@@ -366,7 +381,8 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
     }
     if (
       'error' in message &&
-      message.error.code === -32005 &&
+      message.error.code === MCP_SESSION_NOT_FOUND_ERROR_CODE &&
+      active?.sessionRejected &&
       active?.session &&
       !active.originalError &&
       !active.cancelled
@@ -379,11 +395,13 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
     if (entry?.request.method === 'initialize' && !entry.internal) {
       if ('result' in message && typeof message.result.protocolVersion === 'string') {
         const { protocolVersion } = message.result;
-        const id = entry.issuedSessionId;
+        const sessionId = entry.issuedSessionId;
         remote.setProtocolVersion(protocolVersion);
-        remote.setSessionId(id);
-        setWordPressSession(id, protocolVersion);
-        session = id ? { id, version: protocolVersion, initialize: entry.request } : undefined;
+        remote.setSessionId(sessionId);
+        setWordPressSession(sessionId, protocolVersion);
+        session = sessionId
+          ? { id: sessionId, version: protocolVersion, initialize: entry.request }
+          : undefined;
       } else if ('error' in message) initError = new Error(message.error.message);
       logger.debug('Upstream initialization settled', 'PROXY');
       settleInit?.();
@@ -392,12 +410,18 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
       const { tools } = message.result;
       if (Array.isArray(tools)) remote.rememberTools(tools);
     }
-    deliver(
-      entry,
-      'error' in message && message.error.code === -32005
-        ? (entry?.originalError ?? message)
-        : message
-    );
+    if (entry?.originalError && 'error' in message) {
+      logger.warn(
+        'WordPress request resend failed',
+        'SESSION',
+        `JSON-RPC error ${message.error.code}`
+      );
+      if (entry.sessionRejected && message.error.code === MCP_SESSION_NOT_FOUND_ERROR_CODE) {
+        deliver(entry, entry.originalError);
+        return;
+      }
+    }
+    deliver(entry, message);
   };
   remote.onerror = error => logger.error('WordPress transport error', 'PROXY', error);
   local.onerror = error => logger.error('Client transport error', 'PROXY', error);
@@ -456,10 +480,15 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
   };
   await remote.start();
   await local.start();
-  const observeResponse = (id: string | number, issuedSessionId?: string) => {
+  const observeResponse = (
+    id: string | number,
+    issuedSessionId?: string,
+    sessionRejected = false
+  ) => {
     const entry = pending.get(id);
     if (!entry) return;
     entry.responseStarted = true;
+    entry.sessionRejected = sessionRejected;
     if (issuedSessionId) {
       entry.issuedSessionId = issuedSessionId;
       const version = entry.request.params?.protocolVersion;

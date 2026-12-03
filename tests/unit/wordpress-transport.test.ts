@@ -53,6 +53,10 @@ describe('WordPress transport authentication deadline', () => {
 });
 
 describe('WordPress transport connection setup', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   it('classifies a refused connection as a request that was not sent', async () => {
     jest.resetModules();
     const api = await import('../../src/lib/wordpress-api.js');
@@ -82,6 +86,10 @@ describe('WordPress transport connection setup', () => {
 });
 
 describe('WordPress transport shutdown authentication', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   it('uses Basic auth for DELETE with OAuth enabled and no cached token', async () => {
     const { mockEnv } = await import('../utils/test-helpers.js');
     const restoreEnv = mockEnv({

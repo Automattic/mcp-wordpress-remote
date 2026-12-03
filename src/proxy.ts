@@ -16,7 +16,7 @@ async function WordPressProxy() {
   let bridge: Awaited<ReturnType<typeof startPassThrough>> | undefined;
   const remote = createWordPressTransport(
     (message, error, failure) => bridge?.fail(message, error, failure),
-    (id, sessionId) => bridge?.observeResponse(id, sessionId)
+    (id, sessionId, sessionRejected) => bridge?.observeResponse(id, sessionId, sessionRejected)
   );
   bridge = await startPassThrough(local, remote);
   process.stdin.once('end', () => {

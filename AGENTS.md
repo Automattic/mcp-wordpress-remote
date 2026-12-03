@@ -31,7 +31,7 @@ The version lives in two places that must move together: `version` in `package.j
 ## Architecture notes
 
 - The CLI connects SDK transports directly; client initialization is forwarded without a separate SDK Client or Server handshake.
-- Forward complete JSON-RPC messages, with one replay after a WordPress `-32005` rejection of an established session. Keep protocol-version and method selection with the endpoints; the proxy observes the initialize response to populate HTTP headers.
+- Forward complete JSON-RPC messages, with one replay after a non-2xx WordPress `-32005` rejection of an established session. Keep protocol-version and method selection with the endpoints; the proxy observes the initialize response to populate HTTP headers.
 - An in-flight initialize gates subsequent client methods until its response or failure. Preserve degraded connection handling and never retry through the archived simple-format transport.
 - Keep WordPress authentication/configuration in the shared HTTP header helper. System-proxy responses use Node streams and require Web stream adaptation for SDK SSE parsing.
 - Verify CLI behavior through `tests/integration/pass-through.test.ts`. It can also target a clean installed artifact with `PROXY_TEST_PATH=/absolute/path/to/dist/proxy.js`.
