@@ -48,7 +48,7 @@ interface HeaderParam {
 export type WordPressTransport = StreamableHTTPClientTransport & {
   /** Set the session ID used for subsequent HTTP requests. */
   setSessionId(id: string | undefined): void;
-  /** Try DELETE until the given deadline or 1.5 seconds, warning on failure without rejecting. */
+  /** Try DELETE until the supplied deadline, or for up to 1.5 seconds by default. Warn on failure without rejecting. */
   endSession(id: string, version: string, deadline?: AbortSignal): Promise<void>;
   /** Abandon an in-flight request by closing its response stream (2026 HTTP cancellation). */
   cancelRequest(id: string | number): void;

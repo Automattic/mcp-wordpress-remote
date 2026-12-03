@@ -641,7 +641,11 @@ describe('built proxy pass-through', () => {
       };
       await client.stop();
       const port = (server.address() as { port: number }).port;
-      client = new Client(`http://127.0.0.1:${port}/mcp`, { WP_API_TIMEOUT_MS: '500' });
+      client = new Client(`http://127.0.0.1:${port}/mcp`, {
+        WP_API_TIMEOUT_MS: '500',
+        LOG_LEVEL: '2',
+        LOG_TO_STDERR: 'true',
+      });
       respond = (req, res, message) => {
         if (message.method === 'initialize') {
           initialized(res, message.id, message.id === 0 ? 'expired' : 'replacement');
@@ -678,6 +682,10 @@ describe('built proxy pass-through', () => {
           .filter(({ message }) => message.id === 1)
           .map(({ headers }) => headers['mcp-session-id'])
       ).toEqual(['expired', 'replacement']);
+      if (outcome === 'WordPress error') {
+        await client.stop();
+        expect(client.stderr).not.toContain('WordPress request resend failed');
+      }
     }
   );
 

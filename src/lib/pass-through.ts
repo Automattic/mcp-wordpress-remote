@@ -44,6 +44,7 @@ type Pending = {
   internal?: boolean;
   cancelled?: boolean;
   responseStarted?: boolean;
+  // Keep the HTTP rejection evidence after the SDK receives the JSON-RPC error.
   sessionRejected?: boolean;
   issuedSessionId?: string;
   responseTimer?: ReturnType<typeof setTimeout>;
@@ -410,16 +411,19 @@ export async function startPassThrough(local: Transport, remote: WordPressTransp
       const { tools } = message.result;
       if (Array.isArray(tools)) remote.rememberTools(tools);
     }
-    if (entry?.originalError && 'error' in message) {
+    if (
+      entry?.originalError &&
+      entry.sessionRejected &&
+      'error' in message &&
+      message.error.code === MCP_SESSION_NOT_FOUND_ERROR_CODE
+    ) {
       logger.warn(
         'WordPress request resend failed',
         'SESSION',
         `JSON-RPC error ${message.error.code}`
       );
-      if (entry.sessionRejected && message.error.code === MCP_SESSION_NOT_FOUND_ERROR_CODE) {
-        deliver(entry, entry.originalError);
-        return;
-      }
+      deliver(entry, entry.originalError);
+      return;
     }
     deliver(entry, message);
   };
