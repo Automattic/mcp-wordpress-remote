@@ -37,6 +37,11 @@ const CONNECTION_SETUP_ERRORS = new Set([
   'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
 ]);
 
+/**
+ * `not-sent` permits returning the original rejection after a failed resend;
+ * `no-response` means execution is uncertain or the response was incomplete;
+ * `response` means an HTTP response arrived before the failure.
+ */
 export type RequestFailure = 'not-sent' | 'no-response' | 'response';
 
 /** A tool argument that a 2026 server asks to be mirrored into an `Mcp-Param-*` header. */

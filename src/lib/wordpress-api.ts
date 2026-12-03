@@ -348,6 +348,12 @@ interface RequestExecutionResult {
   sessionIdUsed: string | null;
 }
 
+/**
+ * @param options.allowUnauthenticated With OAuth enabled, permit missing credentials so
+ * the server can issue a challenge; without a configured username, use cached tokens only.
+ * @param options.interactiveAuth Set false to use only valid cached OAuth tokens, without
+ * refresh or browser authorization. Configured JWT and Basic authentication still apply.
+ */
 export async function getWordPressHeaders(
   requestData: any,
   options: { allowUnauthenticated?: boolean; interactiveAuth?: boolean } = {}
@@ -628,6 +634,8 @@ async function refreshSession(failedSessionId: string | null): Promise<void> {
  * connection and uses the proxy's session recovery by default.
  *
  * @param useJsonRpc Deprecated and ignored; requests are always sent as JSON-RPC.
+ * @param options.allowSessionRecovery Set false to return session rejections without
+ * recovery or replay, on both the live proxy connection and standalone requests.
  */
 export async function wpRequest(
   requestData: any,
