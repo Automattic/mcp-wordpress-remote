@@ -259,7 +259,10 @@ export function setWordPressSession(
 }
 
 const LIVE_REQUEST_KEY = Symbol.for('@automattic/mcp-wordpress-remote:live-request');
-type LiveRequest = (params: WordPressRequestParams) => Promise<WordPressResponse>;
+type LiveRequest = (
+  params: WordPressRequestParams,
+  allowSessionRecovery: boolean
+) => Promise<WordPressResponse>;
 
 /** Share the active connection with consumers of the separate /lib bundle. */
 export function bindWordPressRequest(request: LiveRequest): () => void {
@@ -345,9 +348,15 @@ interface RequestExecutionResult {
   sessionIdUsed: string | null;
 }
 
+/**
+ * @param options.allowUnauthenticated With OAuth enabled, permit missing credentials so
+ * the server can issue a challenge; without a configured username, use cached tokens only.
+ * @param options.interactiveAuth Set false to use only valid cached OAuth tokens, without
+ * refresh or browser authorization. Configured JWT and Basic authentication still apply.
+ */
 export async function getWordPressHeaders(
   requestData: any,
-  options: { allowUnauthenticated?: boolean } = {}
+  options: { allowUnauthenticated?: boolean; interactiveAuth?: boolean } = {}
 ): Promise<Record<string, string>> {
   validateEnvironment();
   // Prepare authorization header - try authentication methods in order of priority
@@ -363,7 +372,7 @@ export async function getWordPressHeaders(
   else if (CONFIG.OAUTH_ENABLED) {
     logger.auth('OAuth is the primary authentication method - attempting to get tokens...');
     const oauthTokens =
-      options.allowUnauthenticated && !CONFIG.WP_API_USERNAME
+      options.interactiveAuth === false || (options.allowUnauthenticated && !CONFIG.WP_API_USERNAME)
         ? await getValidTokens(generateServerUrlHash(getRequestUrl()))
         : await getOAuthTokens();
     if (oauthTokens) {
@@ -622,9 +631,11 @@ async function refreshSession(failedSessionId: string | null): Promise<void> {
 
 /**
  * Send one request to WordPress. While the proxy is running, the request rides its live
- * connection, and session recovery is left to the connected client.
+ * connection and uses the proxy's session recovery by default.
  *
  * @param useJsonRpc Deprecated and ignored; requests are always sent as JSON-RPC.
+ * @param options.allowSessionRecovery Set false to return session rejections without
+ * recovery or replay, on both the live proxy connection and standalone requests.
  */
 export async function wpRequest(
   requestData: any,
@@ -639,12 +650,13 @@ export async function wpRequest(
   const liveRequest = (globalThis as Record<PropertyKey, unknown>)[LIVE_REQUEST_KEY] as
     | LiveRequest
     | undefined;
-  if (liveRequest) return liveRequest({ method: requestData.method, ...requestData.params });
+  const allowSessionRecovery = options.allowSessionRecovery !== false;
+  if (liveRequest) {
+    return liveRequest({ method: requestData.method, ...requestData.params }, allowSessionRecovery);
+  }
 
   // Validate environment variables first
   validateEnvironment();
-
-  const allowSessionRecovery = options.allowSessionRecovery !== false;
 
   if (isInitializeRequest(requestData)) {
     cacheInitializeRequest(requestData);

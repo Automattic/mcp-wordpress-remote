@@ -22,7 +22,9 @@ The token directory remains namespaced by package version. Each resolved upstrea
 
 ## Renewal and permission recovery
 
-Expired or server-rejected access tokens are renewed under the same atomic file lock used for browser authorization. Only the owner refreshes or opens a browser; waiting processes reuse the saved result. The refresh response replaces the token pair atomically. If the server omits a replacement refresh token, the original is retained. A stale rejection cannot delete a replacement token saved by another process.
+For normal MCP requests, expired or server-rejected access tokens are renewed under the same atomic file lock used for browser authorization. Only the owner refreshes or opens a browser; waiting processes reuse the saved result. The refresh response replaces the token pair atomically. If the server omits a replacement refresh token, the original is retained. A stale rejection cannot delete a replacement token saved by another process.
+
+Session deletion uses a valid cached OAuth access token without refreshing it or starting browser authorization. Configured JWT or Basic authentication remains available. If deletion cannot authenticate, the session can remain open until it expires.
 
 Only invalid_grant falls back from refresh to browser authorization. Other refresh failures retain credentials and report failure. Waiters have a bounded timeout and fail if the owner ends or becomes stale without saving valid tokens; they do not each open their own login. A later request can recover an orphaned lock.
 

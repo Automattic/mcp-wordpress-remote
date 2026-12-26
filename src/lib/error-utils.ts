@@ -8,7 +8,8 @@ import { McpError } from '@modelcontextprotocol/sdk/types.js';
 import { APIError } from './oauth-types.js';
 
 /** MCP JSON-RPC error code for a request timeout (per mapHttpStatusToMcpCode). */
-const MCP_TIMEOUT_ERROR_CODE = -32001;
+export const MCP_TIMEOUT_ERROR_CODE = -32001;
+export const MCP_SESSION_NOT_FOUND_ERROR_CODE = -32005;
 
 /**
  * Structured description of a connection-level failure (TLS, DNS, refused, etc.).

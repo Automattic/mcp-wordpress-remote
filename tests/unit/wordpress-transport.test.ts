@@ -52,6 +52,86 @@ describe('WordPress transport authentication deadline', () => {
   });
 });
 
+describe('WordPress transport connection setup', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('classifies a refused connection as a request that was not sent', async () => {
+    jest.resetModules();
+    const api = await import('../../src/lib/wordpress-api.js');
+    const fetch = await import('../../src/lib/fetch-utils.js');
+    jest.spyOn(api, 'getWordPressHeaders').mockResolvedValue({ Authorization: 'Bearer fixture' });
+    jest.spyOn(fetch, 'proxyFetch').mockRejectedValue(
+      Object.assign(new Error('fetch failed'), {
+        cause: Object.assign(new Error('Connection refused'), { code: 'ECONNREFUSED' }),
+      })
+    );
+    const failure = jest.fn();
+    const { createWordPressTransport } = await import('../../src/lib/wordpress-transport.js');
+    const transport = createWordPressTransport(failure);
+    const request = { jsonrpc: '2.0' as const, id: 1, method: 'tools/list' };
+    try {
+      await transport.start();
+      await expect(transport.send(request)).rejects.toMatchObject({ code: 'ECONNREFUSED' });
+      expect(failure).toHaveBeenCalledWith(
+        request,
+        expect.objectContaining({ code: 'ECONNREFUSED' }),
+        'not-sent'
+      );
+    } finally {
+      await transport.close();
+    }
+  });
+});
+
+describe('WordPress transport shutdown authentication', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('uses Basic auth for DELETE with OAuth enabled and no cached token', async () => {
+    const { mockEnv } = await import('../utils/test-helpers.js');
+    const restoreEnv = mockEnv({
+      WP_API_URL: 'https://example.test/mcp',
+      OAUTH_ENABLED: 'true',
+      OAUTH_FLOW_TYPE: 'authorization_code',
+      OAUTH_USE_PKCE: 'true',
+      JWT_TOKEN: '',
+      WP_API_USERNAME: 'fixture-user',
+      WP_API_PASSWORD: 'fixture-password',
+      CUSTOM_HEADERS: '',
+    });
+    try {
+      jest.resetModules();
+      const auth = await import('../../src/lib/persistent-auth-config.js');
+      jest.spyOn(auth, 'getValidTokens').mockResolvedValue(null);
+      const { MCPOAuthProvider } = await import('../../src/lib/mcp-oauth-provider.js');
+      const authorize = jest
+        .spyOn(MCPOAuthProvider.prototype, 'authorize')
+        .mockRejectedValue(new Error('Interactive sign-in is unavailable in this test'));
+      const fetch = await import('../../src/lib/fetch-utils.js');
+      const network = jest
+        .spyOn(fetch, 'proxyFetch')
+        .mockResolvedValue(new Response(null, { status: 204 }) as any);
+      const { createWordPressTransport } = await import('../../src/lib/wordpress-transport.js');
+      const transport = createWordPressTransport(jest.fn());
+
+      await transport.endSession('closing', '2025-11-25');
+
+      expect(network).toHaveBeenCalledTimes(1);
+      const [, request] = network.mock.calls[0];
+      expect(request?.method).toBe('DELETE');
+      expect(new Headers(request?.headers).get('Authorization')).toBe(
+        'Basic ' + Buffer.from('fixture-user:fixture-password').toString('base64')
+      );
+      expect(authorize).not.toHaveBeenCalled();
+    } finally {
+      restoreEnv();
+    }
+  });
+});
+
 describe('WordPress transport rejected OAuth token', () => {
   const initialize = {
     jsonrpc: '2.0' as const,
